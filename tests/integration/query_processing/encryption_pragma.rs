@@ -1,22 +1,23 @@
 //! Tests for `PRAGMA cipher` and `PRAGMA hexkey`, which encrypt a new,
 //! empty database. Most tests also check that a defect of the old PRAGMA
-//! path does not come back: a keyless connection next to an encrypted
-//! database, a cached database that ignores the PRAGMA encryption, keys that
-//! apply inside a transaction or to the wrong database, and plaintext writes
-//! after a setup that failed or is not complete.
+//! path does not come back: a keyless connection that can read or write an
+//! encrypted database, a cached database that ignores the PRAGMA encryption,
+//! keys that apply inside a transaction or to the wrong database, and
+//! plaintext writes after a setup that failed or is not complete.
 
 use crate::common::ExecRows;
 use std::sync::Arc;
 use turso_core::{
-    ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, OpenFlags,
-    OpenOptions, PlatformIO, SessionRole, IO,
+    ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, LimboError,
+    OpenFlags, OpenOptions, PlatformIO, SessionRole, IO,
 };
 use turso_sqlite::SqliteDialect;
 
-const CIPHER: &str = "aegis256";
-const KEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
-const OTHER_KEY: &str = "a2ccfeb5f690ed0ebf01a843f22222f11ed11d9348213f6d8113b677ae84ad38";
-const KEY_128: &str = "b1bbfda4f589dc9daaf004fe21111e00";
+pub(super) const CIPHER: &str = "aegis256";
+pub(super) const KEY: &str = "b1bbfda4f589dc9daaf004fe21111e00dc00c98237102f5c7002a5669fc76327";
+pub(super) const OTHER_KEY: &str =
+    "a2ccfeb5f690ed0ebf01a843f22222f11ed11d9348213f6d8113b677ae84ad38";
+pub(super) const KEY_128: &str = "b1bbfda4f589dc9daaf004fe21111e00";
 const MARKER: &str = "pragma-encryption-marker";
 const REFUSED: &str = "encryption must be configured when opening the database";
 const KEY_SET: &str = "encryption key is set for this session";
@@ -95,7 +96,10 @@ impl Env {
     }
 }
 
-fn connect(db: &Arc<Database>, hexkey: Option<&str>) -> turso_core::Result<Arc<Connection>> {
+pub(super) fn connect(
+    db: &Arc<Database>,
+    hexkey: Option<&str>,
+) -> turso_core::Result<Arc<Connection>> {
     db.connect(
         ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
             hexkey.map(|hexkey| EncryptionKey::from_hex_string(hexkey).unwrap()),
@@ -107,7 +111,7 @@ fn cipher_sql(cipher: &str) -> String {
     format!("PRAGMA cipher = '{cipher}'")
 }
 
-fn key_sql(hexkey: &str) -> String {
+pub(super) fn key_sql(hexkey: &str) -> String {
     format!("PRAGMA hexkey = '{hexkey}'")
 }
 
@@ -135,6 +139,15 @@ fn active_cipher(conn: &Arc<Connection>) -> Vec<(String,)> {
     conn.exec_rows("PRAGMA cipher")
 }
 
+/// A connection without the key of an encrypted database is locked: it
+/// reads nothing and refuses statements with "file is not a database".
+#[track_caller]
+fn assert_locked(conn: &Arc<Connection>) {
+    let error = conn.execute("SELECT 1").unwrap_err();
+    assert!(matches!(error, LimboError::NotADB), "{error}");
+    assert_eq!(hexkey_state(conn), KEY_NOT_SET);
+}
+
 #[track_caller]
 fn assert_refused(result: turso_core::Result<()>, reason: &str) {
     let error = result.unwrap_err().to_string();
@@ -143,16 +156,14 @@ fn assert_refused(result: turso_core::Result<()>, reason: &str) {
 }
 
 /// Reopens the closed database cold and checks that only the right
-/// credentials open it and that the rows survived.
+/// credentials open it and that the rows survived. An open without a key
+/// gives a locked database, which reads nothing.
 fn assert_reopens_encrypted(env: &Env, cipher: &str, hexkey: &str) {
     assert!(env.header().starts_with(b"Turso"));
     assert!(!env.holds(MARKER), "plaintext row found on disk");
-    assert!(Database::open(
-        env.io.clone(),
-        &env.path,
-        env.options(DatabaseOpts::new().with_encryption(true))
-    )
-    .is_err());
+    let locked = env.open();
+    assert_locked(&connect(&locked, None).unwrap());
+    drop(locked);
     let wrong_key = if hexkey == OTHER_KEY { KEY } else { OTHER_KEY };
     let wrong_key = &wrong_key[..hexkey.len()];
     assert!(env.open_keyed(cipher, wrong_key).is_err());
@@ -286,14 +297,13 @@ fn encryption_pragmas_wait_for_other_connections_and_bind_the_database() {
     drop(peer);
 
     encrypt(&owner);
-    assert!(connect(&db, None).is_err());
+    // A connection or an open without the key gets the database, but its
+    // connections are locked.
+    assert_locked(&connect(&db, None).unwrap());
     assert!(connect(&db, Some(OTHER_KEY)).is_err());
-    assert!(Database::open(
-        env.io.clone(),
-        &env.path,
-        env.options(DatabaseOpts::new().with_encryption(true))
-    )
-    .is_err());
+    let keyless = env.open();
+    assert!(Arc::ptr_eq(&keyless, &db));
+    assert_locked(&connect(&keyless, None).unwrap());
     assert!(env.open_keyed(CIPHER, OTHER_KEY).is_err());
     assert!(env.open_keyed("aes256gcm", KEY).is_err());
     let cached = env.open_keyed(CIPHER, KEY).unwrap();
