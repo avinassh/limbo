@@ -6504,6 +6504,7 @@ impl Pager {
     ) -> Result<()> {
         let _lock = self.shared.init_lock.lock();
         self.check_can_encrypt_new_database()?;
+        self.check_cipher_fits_page_size(cipher)?;
         // Do each step that can fail before the first change.
         let context =
             EncryptionContext::new(cipher, key, self.get_page_size_unchecked().get() as usize)?;
@@ -6576,6 +6577,22 @@ impl Pager {
             return Err(encryption_pragma_refused(
                 "other connections use the database",
             ));
+        }
+        Ok(())
+    }
+
+    /// Checks that a page keeps at least [PageSize::MIN_USABLE_SPACE] usable
+    /// bytes after the bytes that `cipher` reserves, as the file format
+    /// requires. Only the AEGIS-256 ciphers on 512-byte pages fail.
+    pub(crate) fn check_cipher_fits_page_size(&self, cipher: CipherMode) -> Result<()> {
+        let page_size = self.get_page_size_unchecked();
+        let reserved_space = cipher.metadata_size() as u8;
+        if !page_size.has_valid_reserved_space(reserved_space) {
+            return Err(LimboError::InvalidArgument(format!(
+                "cipher {cipher} reserves {reserved_space} bytes in each page, which leaves less than {} usable bytes in a page of {} bytes",
+                PageSize::MIN_USABLE_SPACE,
+                page_size.get()
+            )));
         }
         Ok(())
     }

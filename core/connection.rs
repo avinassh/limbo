@@ -569,6 +569,9 @@ pub struct Connection {
     /// True while `pending_encryption` holds a value. Lets each statement
     /// check for an incomplete encryption setup without taking the lock.
     pub(super) encryption_setup_pending: AtomicBool,
+    /// True when the connection refuses `PRAGMA cipher = ...` and
+    /// `PRAGMA hexkey = ...`. See [Connection::disable_encryption_pragmas].
+    pub(super) encryption_pragmas_disabled: AtomicBool,
     pub(super) sync_mode: AtomicSyncMode,
     pub(super) temp_store: AtomicTempStore,
     pub(super) data_sync_retry: AtomicBool,
@@ -4481,6 +4484,15 @@ impl Connection {
         ))
     }
 
+    /// Makes the connection refuse `PRAGMA cipher = ...` and
+    /// `PRAGMA hexkey = ...`. A server that runs the SQL of its clients on a
+    /// shared connection calls it, so that a client cannot encrypt the
+    /// database with a key that the server does not have.
+    pub fn disable_encryption_pragmas(&self) {
+        self.encryption_pragmas_disabled
+            .store(true, Ordering::Release);
+    }
+
     /// Checks an assignment to `PRAGMA cipher` or `PRAGMA hexkey` when it is
     /// prepared, so that a refused assignment fails before it runs.
     /// [Connection::set_encryption_pragma] checks again when it runs.
@@ -4503,6 +4515,11 @@ impl Connection {
     /// changes nothing: a value that was accepted before stays.
     pub(crate) fn set_encryption_pragma(&self, setting: EncryptionSetting) -> Result<()> {
         self.check_new_database_encryption(true)?;
+        if let EncryptionSetting::Cipher(cipher) = setting {
+            // Check the page size now, not when the key comes: the setup
+            // must not wait for a key that cannot finish it.
+            self.pager.load().check_cipher_fits_page_size(cipher)?;
+        }
         let mut pending = self.pending_encryption.lock();
         match (pending.as_ref(), &setting) {
             (Some(EncryptionSetting::Cipher(cipher)), EncryptionSetting::Key(key))
@@ -4535,6 +4552,11 @@ impl Connection {
     /// active statements checked: the running PRAGMA is one of them, and a
     /// PRAGMA that is prepared again when it starts to run is one as well.
     fn check_new_database_encryption(&self, running: bool) -> Result<()> {
+        if self.encryption_pragmas_disabled.load(Ordering::Acquire) {
+            return Err(encryption_pragma_refused(
+                "this connection does not accept them",
+            ));
+        }
         let pager = self.pager.load();
         if !pager.is_encryption_enabled() {
             return Err(LimboError::InvalidArgument(
@@ -4552,6 +4574,14 @@ impl Connection {
         // Other processes can use the same new database file.
         if self.db.opts.enable_multiprocess_wal {
             return Err(encryption_pragma_refused("multiprocess WAL is enabled"));
+        }
+        // The PRAGMAs write nothing, but they decide how each later write of
+        // each connection is encrypted.
+        if self.db.is_readonly() {
+            return Err(encryption_pragma_refused("the database is read-only"));
+        }
+        if self.is_query_only() {
+            return Err(encryption_pragma_refused("PRAGMA query_only is on"));
         }
         if !self.get_auto_commit() || self.get_tx_state() != TransactionState::None {
             return Err(encryption_pragma_refused("a transaction is open"));

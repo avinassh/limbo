@@ -8,8 +8,8 @@
 use crate::common::ExecRows;
 use std::sync::Arc;
 use turso_core::{
-    ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, OpenOptions,
-    PlatformIO, SessionRole, IO,
+    ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, OpenFlags,
+    OpenOptions, PlatformIO, SessionRole, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -696,4 +696,76 @@ fn encryption_pragmas_are_refused_with_multiprocess_wal() {
     let conn = connect(&db, None).unwrap();
     assert_refused(conn.execute(cipher_sql(CIPHER)), "multiprocess WAL");
     assert_refused(conn.execute(key_sql(KEY)), "multiprocess WAL");
+}
+
+/// The PRAGMAs write nothing when they run, but they decide how each later
+/// write is encrypted, also the writes of other connections. So a connection
+/// that must not write refuses them.
+#[test]
+fn encryption_pragmas_are_refused_on_a_connection_that_must_not_write() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        conn.execute("PRAGMA query_only = 1").unwrap();
+        assert_refused(conn.execute(cipher_sql(CIPHER)), "PRAGMA query_only is on");
+        assert_refused(conn.execute(key_sql(KEY)), "PRAGMA query_only is on");
+        assert_eq!(hexkey_state(&conn), KEY_NOT_SET);
+        conn.execute("PRAGMA query_only = 0").unwrap();
+        encrypt(&conn);
+        fill(&conn);
+        conn.close().unwrap();
+    }
+    assert_reopens_encrypted(&env, CIPHER, KEY);
+
+    let env = Env::new();
+    std::fs::File::create(&env.path).unwrap();
+    let db = Database::open(
+        env.io.clone(),
+        &env.path,
+        env.options(DatabaseOpts::new().with_encryption(true))
+            .flags(OpenFlags::ReadOnly),
+    )
+    .unwrap();
+    let conn = connect(&db, None).unwrap();
+    assert_refused(
+        conn.execute(cipher_sql(CIPHER)),
+        "the database is read-only",
+    );
+    assert_refused(conn.execute(key_sql(KEY)), "the database is read-only");
+    assert_eq!(hexkey_state(&conn), KEY_NOT_SET);
+}
+
+/// The file format requires at least 480 usable bytes in each page after
+/// the bytes that the cipher reserves. On 512-byte pages, the AEGIS-256
+/// ciphers reserve 48 bytes and leave only 464.
+#[test]
+fn a_cipher_that_leaves_less_than_480_usable_bytes_is_refused() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        conn.execute("PRAGMA page_size = 512").unwrap();
+        for cipher in ["aegis256", "aegis256x2", "aegis256x4"] {
+            let error = conn.execute(cipher_sql(cipher)).unwrap_err().to_string();
+            assert!(error.contains("less than 480 usable bytes"), "{error}");
+        }
+        // A refused cipher does not wait for a key, so other statements run.
+        assert_eq!(hexkey_state(&conn), KEY_NOT_SET);
+        conn.execute(key_sql(KEY_128)).unwrap();
+        // The cipher is refused when the key waits for it, too.
+        let error = conn
+            .execute(cipher_sql("aegis256"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("less than 480 usable bytes"), "{error}");
+        // AEGIS-128L reserves 32 bytes and leaves exactly 480.
+        conn.execute(cipher_sql("aegis128l")).unwrap();
+        fill(&conn);
+        conn.close().unwrap();
+    }
+    let header = env.header();
+    assert_eq!(u16::from_be_bytes([header[16], header[17]]), 512);
+    assert_eq!(header[20], 32);
+    assert_reopens_encrypted(&env, "aegis128l", KEY_128);
 }
