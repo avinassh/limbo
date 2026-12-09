@@ -7254,6 +7254,7 @@ dependencies = [
  "tempfile",
  "turso_core",
  "turso_macros",
+ "turso_pg",
  "turso_sqlite",
 ]
 
