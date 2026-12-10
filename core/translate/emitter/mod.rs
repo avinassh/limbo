@@ -538,10 +538,11 @@ impl<'a> Resolver<'a> {
         if depth > ast::MAX_QUERY_DEPTH {
             return Err(query_nested_too_deeply_error());
         }
-        crate::stack::check_stack_depth()?;
+        let stack = crate::stack::check_stack_depth()?;
         self.query_nesting_depth.set(depth + 1);
         Ok(NestedQueryGuard {
             depth: &self.query_nesting_depth,
+            _stack: stack,
         })
     }
 
@@ -910,6 +911,9 @@ impl<'a> Resolver<'a> {
 /// planner leaves the nested query.
 pub(crate) struct NestedQueryGuard<'r> {
     depth: &'r Cell<usize>,
+    /// Keeps the reserve of the stack check while the planner is in the
+    /// nested query.
+    _stack: crate::stack::StackCheckGuard,
 }
 
 impl Drop for NestedQueryGuard<'_> {
