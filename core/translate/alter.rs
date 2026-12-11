@@ -44,7 +44,10 @@ use crate::{
         plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
         trigger::create_trigger_to_sql,
     },
-    util::{normalize_ident, parse_numeric_literal, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
+    util::{
+        normalize_ident, parse_negated_numeric_literal, parse_numeric_literal,
+        PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
+    },
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
@@ -193,7 +196,7 @@ pub(crate) fn eval_constant_default_value(expr: &ast::Expr) -> Result<Value> {
                 (op, inner.as_ref())
             {
                 if !text.starts_with("0x") && !text.starts_with("0X") {
-                    return parse_numeric_literal(&format!("-{text}"));
+                    return parse_negated_numeric_literal(text);
                 }
             }
             let value = eval_constant_default_value(inner)?;

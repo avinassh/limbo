@@ -3201,8 +3201,7 @@ fn translate_unary_expr(
             translate_expr(program, referenced_tables, expr, target_register, resolver)
         }
         (UnaryOperator::Negative, ast::Expr::Literal(ast::Literal::Numeric(numeric_value))) => {
-            let numeric_value = "-".to_owned() + numeric_value;
-            match parse_numeric_literal(&numeric_value)? {
+            match parse_negated_numeric_literal(numeric_value)? {
                 Value::Numeric(Numeric::Integer(int_value)) => {
                     program.emit_insn(Insn::Integer {
                         value: int_value,
