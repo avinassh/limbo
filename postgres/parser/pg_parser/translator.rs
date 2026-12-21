@@ -9013,27 +9013,19 @@ impl PostgreSQLTranslator {
 /// VALUE 'x' BEFORE ''`. `has_position` says whether the parse tree has a
 /// label that the new one goes before or after.
 pub fn unsupported_alter_enum(sql: &str, has_position: bool) -> Option<&'static str> {
-    use pg_query::protobuf::Token;
-    let tokens = pg_query::scan_tokens(sql).ok()?;
-    let tokens: Vec<_> = tokens
-        .into_iter()
-        .filter(|token| {
-            token.token != Token::CComment as i32 && token.token != Token::SqlComment as i32
-        })
-        .collect();
+    use pg_grammar_tables::active::tok;
+    let scan = crate::scan(sql).ok()?;
+    let tokens = scan.tokens();
     if tokens
         .windows(2)
-        .any(|pair| pair[0].token == Token::Rename as i32 && pair[1].token == Token::ValueP as i32)
+        .any(|pair| pair[0].code == tok::RENAME && pair[1].code == tok::VALUE_P)
     {
         return Some("ALTER TYPE ... RENAME VALUE of an empty label is not supported");
     }
-    let is_string = |token: &pg_query::protobuf::ScanToken| {
-        token.token == Token::Sconst as i32 || token.token == Token::Usconst as i32
-    };
+    let is_string = |code| code == tok::SCONST || code == tok::USCONST;
     if !has_position
         && tokens.windows(2).any(|pair| {
-            (pair[0].token == Token::Before as i32 || pair[0].token == Token::After as i32)
-                && is_string(&pair[1])
+            (pair[0].code == tok::BEFORE || pair[0].code == tok::AFTER) && is_string(pair[1].code)
         })
     {
         return Some("ALTER TYPE ... ADD VALUE next to an empty label is not supported");
@@ -10462,14 +10454,14 @@ pub fn unnamed_index_name<E>(
     let name = available_object_name(&table, Some(&columns), "idx", |name| {
         name_is_taken(schema, &table, name)
     })?;
-    let on_location = pg_query::scan(sql)
+    let on_location = crate::scan(sql)
         .expect("a statement that parses also scans")
-        .tokens
+        .tokens()
         .iter()
-        .filter(|token| {
-            token.token == pg_query::protobuf::Token::On as i32 && token.start < relation.location
+        .rfind(|token| {
+            token.code == pg_grammar_tables::active::tok::ON
+                && i64::from(token.start) < i64::from(relation.location())
         })
-        .next_back()
         .expect("CREATE INDEX has ON before its table")
         .start;
     Ok(Some((on_location as usize, name)))
@@ -10562,26 +10554,27 @@ pub struct PgDropSchemaStmt {
     pub cascade: bool,
 }
 
-/// Try to extract a CREATE SCHEMA statement from pg_query parse output.
+/// Try to extract a CREATE SCHEMA statement from the parse output.
 fn try_extract_create_schema(
     parse_result: &ParseResult,
 ) -> Result<Option<PgCreateSchemaStmt>, ParseError> {
-    use pg_query::NodeRef;
-
-    let nodes = parse_result.protobuf.nodes();
-    if nodes.is_empty() {
-        return Ok(None);
-    }
-    let NodeRef::CreateSchemaStmt(cs) = &nodes[0].0 else {
+    let Some(raw) = parse_result.statements().next() else {
         return Ok(None);
     };
-    if cs.authrole.is_some() {
+    let Some(NodeRef::CreateSchemaStmt(cs)) = raw.stmt() else {
+        return Ok(None);
+    };
+    if cs.authrole().is_some() {
         return Err(ParseError::not_supported("CREATE SCHEMA ... AUTHORIZATION"));
     }
     Ok(Some(PgCreateSchemaStmt {
-        if_not_exists: cs.if_not_exists,
-        name: cs.schemaname.clone(),
-        elements: create_schema_elements(&cs.schema_elts, &cs.schemaname)?,
+        if_not_exists: cs.if_not_exists(),
+        name: cs.schemaname().unwrap_or_default().to_string(),
+        elements: create_schema_elements(
+            raw,
+            cs.schema_elts(),
+            cs.schemaname().unwrap_or_default(),
+        )?,
     }))
 }
 
@@ -10589,42 +10582,60 @@ fn try_extract_create_schema(
 /// transformCreateSchemaStmtElements(): an object named without a schema
 /// goes to the new schema, an object named with another schema is an error,
 /// and the statements run grouped by kind, so that a view can come before
-/// the table it reads.
+/// the table it reads. The SQL of an element is its text in `raw`, from its
+/// first token to the next element, with the schema written before the
+/// name of an object that the text names without one.
 fn create_schema_elements(
-    elements: &[pg_query::protobuf::Node],
+    raw: View<'_, pg_ast::RawStmt>,
+    elements: ListRef<'_>,
     schema: &str,
 ) -> Result<Vec<String>, ParseError> {
-    use pg_query::NodeEnum;
-
+    let tokens = crate::statement_tokens(raw)?;
+    let starts = crate::element_starts(&tokens);
+    if starts.len() != elements.len() {
+        return Err(ParseError::internal_error(
+            "CREATE SCHEMA: the elements are not where the text has them",
+        ));
+    }
+    let source = raw.ast().source();
     let mut elements = elements
         .iter()
-        .map(|element| {
-            let mut element = element
-                .node
-                .clone()
-                .expect("CREATE SCHEMA elements are statements");
-            let (order, relation) = match &mut element {
-                NodeEnum::CreateSeqStmt(stmt) => (0, stmt.sequence.as_mut()),
-                NodeEnum::CreateStmt(stmt) => (1, stmt.relation.as_mut()),
-                NodeEnum::ViewStmt(stmt) => (2, stmt.view.as_mut()),
-                NodeEnum::IndexStmt(stmt) => (3, stmt.relation.as_mut()),
-                NodeEnum::CreateTrigStmt(stmt) => (4, stmt.relation.as_mut()),
-                NodeEnum::GrantStmt(_) => (5, None),
+        .zip(0..)
+        .map(|(element, k)| {
+            let element = element.expect("CREATE SCHEMA elements are statements");
+            let (order, relation) = match element {
+                NodeRef::CreateSeqStmt(stmt) => (0, stmt.sequence()),
+                NodeRef::CreateStmt(stmt) => (1, stmt.relation()),
+                NodeRef::ViewStmt(stmt) => (2, stmt.view()),
+                NodeRef::IndexStmt(stmt) => (3, stmt.relation()),
+                NodeRef::CreateTrigStmt(stmt) => (4, stmt.relation()),
+                NodeRef::GrantStmt(_) => (5, None),
                 other => unreachable!("CREATE SCHEMA cannot contain {other:?}"),
             };
+            let first = starts[k];
+            let last = starts.get(k + 1).map_or(tokens.len(), |&next| next) - 1;
+            let start = tokens[first].start as usize;
+            let mut sql = source
+                .get(start..tokens[last].end as usize)
+                .ok_or_else(|| ParseError::internal_error("CREATE SCHEMA: no text for an element"))?
+                .to_string();
             if let Some(relation) = relation {
-                if relation.schemaname.is_empty() {
-                    relation.schemaname = schema.to_string();
-                } else if relation.schemaname != schema {
+                if relation.schemaname().unwrap_or_default().is_empty() {
+                    let at = usize::try_from(relation.location())
+                        .ok()
+                        .and_then(|location| location.checked_sub(start))
+                        .filter(|&at| sql.is_char_boundary(at))
+                        .ok_or_else(|| {
+                            ParseError::internal_error("CREATE SCHEMA: no name in an element")
+                        })?;
+                    sql.insert_str(at, &format!("{}.", crate::quote_identifier(schema)));
+                } else if relation.schemaname().unwrap_or_default() != schema {
                     return Err(ParseError::sqlstate(ERRCODE_INVALID_SCHEMA_DEFINITION, format!(
                             "CREATE specifies a schema ({}) different from the one being created ({schema})",
-                            relation.schemaname
+                            relation.schemaname().unwrap_or_default()
                         )));
                 }
             }
-            let sql = element
-                .deparse(pg_query::DeparseOptions::default())
-                .map_err(|e| ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED, e.to_string()))?;
             Ok((order, sql))
         })
         .collect::<Result<Vec<_>, ParseError>>()?;
