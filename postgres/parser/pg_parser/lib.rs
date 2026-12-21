@@ -17,6 +17,7 @@ use pg_grammar_tables::TokenCode;
 use pg_lexer::keywords::KeywordCategory;
 use pg_lexer::{LexConfig, PgError, Scan, Token};
 use pg_parser::{ParseOptions, ParseOutput, Statements};
+use turso_pg_catalog::errcodes::ERRCODE_STATEMENT_TOO_COMPLEX;
 
 use crate::{
     names, sequence_name_text, takes_sequence_name, ForeignKeyTable, ParseError, RegConstant,
@@ -28,6 +29,29 @@ const RPAREN: TokenCode = b')' as TokenCode;
 const DOT: TokenCode = b'.' as TokenCode;
 const LBRACKET: TokenCode = b'[' as TokenCode;
 const RBRACKET: TokenCode = b']' as TokenCode;
+
+/// The deepest tree, as [`ParseOutput::max_depth`] counts it (nodes and
+/// non-empty lists), that [`parse`] gives to the rest of turso. The
+/// translator and a few helpers recurse once per level of the tree, and
+/// tursopg runs each statement on a thread with a 2 MiB stack. A deeper tree
+/// is refused with PostgreSQL's error for a statement too deep to process,
+/// 54001 "stack depth limit exceeded", which the dialect answers by trying
+/// the SQLite parser, as it does for every other parse error.
+///
+/// 100 keeps every tree that pg_query could give. Its protobuf decoder takes
+/// at most 100 nested messages, two for each node, so it failed on
+/// `SELECT 1+(1+(...))` from 47 levels on (depth 53 here), on 47 nested
+/// function calls, `NOT`s, `coalesce`s or arrays (depth 99; the deepest it
+/// took, at 46 levels, is 97), on 16 nested scalar subqueries (depth 69)
+/// and on 24 nested `CASE`s (depth 77).
+///
+/// Nested arithmetic needs the most stack for each level of the tree. In a
+/// debug build the translator takes about 20 KiB for each level, 17 KiB of
+/// it in `translate_a_expr` and `translate_binary_expr`, and
+/// `Connection::execute` runs `1+(1+(...))` on a 2 MiB stack up to 100
+/// levels (depth 106) and overflows it at 101. The limit allows 94 levels.
+/// A release build needs far less (PG_PARSER_PORT.md, "The depth limit").
+pub const MAX_TREE_DEPTH: usize = 100;
 
 /// A parsed SQL string: turso-pg-parser's tree, which owns its own copy
 /// of the source, and the notices the parser raised.
@@ -66,6 +90,12 @@ impl fmt::Debug for ParseResult {
 pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
     let output = pg_parser::parse(sql, &ParseOptions::default())
         .map_err(|failure| parse_error(failure.error))?;
+    if output.max_depth() > MAX_TREE_DEPTH {
+        return Err(ParseError::sqlstate(
+            ERRCODE_STATEMENT_TOO_COMPLEX,
+            "stack depth limit exceeded",
+        ));
+    }
     Ok(ParseResult { output })
 }
 
@@ -835,4 +865,41 @@ pub(crate) fn keyword_requires_quoting(ident: &str) -> bool {
     pg_lexer::keywords::lookup(ident.as_bytes()).is_some_and(|keyword| {
         pg_lexer::keywords::keyword(keyword).category != KeywordCategory::Unreserved
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `1+(1+(...))` with `levels` levels: a SelectStmt in a RawStmt, its
+    /// target list, a ResTarget, then an A_Expr for each level and the last
+    /// A_Const, so `levels + 6` deep.
+    fn nested_arithmetic(levels: usize) -> String {
+        format!("SELECT {}1{}", "1+(".repeat(levels), ")".repeat(levels))
+    }
+
+    #[test]
+    fn a_tree_as_deep_as_the_limit_is_parsed_and_a_deeper_one_is_refused() {
+        let levels = MAX_TREE_DEPTH - 6;
+        let parsed = parse(&nested_arithmetic(levels)).unwrap();
+        assert_eq!(parsed.output().max_depth(), MAX_TREE_DEPTH);
+        let error = parse(&nested_arithmetic(levels + 1)).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ParseError::Sqlstate { sqlstate: "54001", message, .. }
+                    if message == "stack depth limit exceeded"
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// The statements that turso splits with `split_statements` are not
+    /// walked, so it takes trees of any depth, as pg_query's splitter did.
+    #[test]
+    fn split_statements_takes_trees_deeper_than_the_limit() {
+        let deep = nested_arithmetic(MAX_TREE_DEPTH);
+        let statements = split_statements(&format!("{deep}; SELECT 2")).unwrap();
+        assert_eq!(statements, [deep, "SELECT 2".to_string()]);
+    }
 }

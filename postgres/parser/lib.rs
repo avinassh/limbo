@@ -1452,6 +1452,22 @@ mod tests {
         }
     }
 
+    /// A statement nested far deeper than any limit is refused with an error,
+    /// not a stack overflow, also on the 2 MiB stack that tursopg runs a
+    /// statement on: pg_query's C checks its stack, and turso-pg-parser's
+    /// trees are refused by depth before anything walks them.
+    #[test]
+    fn a_statement_nested_too_deeply_is_refused_on_a_2_mib_stack() {
+        let sql = format!("SELECT 1{}", " + 1".repeat(100_000));
+        let error = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || parse(&sql).map(|_| ()).unwrap_err().to_string())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(error.contains("stack depth limit exceeded"), "{error}");
+    }
+
     #[test]
     fn test_parse_complex_query() {
         let sql = "WITH regional_sales AS (
