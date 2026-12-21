@@ -15,7 +15,11 @@ name = "turso_pg_parser"
 path = "lib.rs"
 
 [dependencies]
-pg_query = { workspace = true }
+pg_query = { workspace = true, optional = true }
+pg-parser = { workspace = true, optional = true }
+pg-ast = { workspace = true, optional = true }
+pg-lexer = { workspace = true, optional = true }
+pg-grammar-tables = { workspace = true, optional = true }
 phf = { workspace = true }
 thiserror = { workspace = true }
 turso_ast = { workspace = true }
@@ -25,7 +29,13 @@ turso_pg_catalog = { workspace = true }
 criterion = { workspace = true }
 
 [features]
-default = []
+default = ["pg_query"]
+# Parse with pg_query: libpg_query, whose trees reach Rust as protobuf.
+pg_query = ["dep:pg_query"]
+# Parse with turso-pg-parser instead, and read its trees through views
+# (PG_PARSER_PORT.md). It takes precedence when both features are on, so
+# that a crate can turn it on through a dependent that keeps the defaults.
+pg_parser = ["dep:pg-parser", "dep:pg-ast", "dep:pg-lexer", "dep:pg-grammar-tables"]
 # Enable validation against real PostgreSQL (requires psql installed)
 validate_psql = []
 # Accept CREATE TRIGGER ... EXECUTE FUNCTION test_assign(...), which the

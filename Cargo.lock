@@ -4379,6 +4379,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg-ast"
+version = "0.0.0"
+source = "git+https://github.com/avinassh/pg_parser?rev=21d300687976ce1a7f1d1f2f23ac97609aeba791#21d300687976ce1a7f1d1f2f23ac97609aeba791"
+
+[[package]]
+name = "pg-grammar-tables"
+version = "0.0.0"
+source = "git+https://github.com/avinassh/pg_parser?rev=21d300687976ce1a7f1d1f2f23ac97609aeba791#21d300687976ce1a7f1d1f2f23ac97609aeba791"
+
+[[package]]
+name = "pg-lexer"
+version = "0.0.0"
+source = "git+https://github.com/avinassh/pg_parser?rev=21d300687976ce1a7f1d1f2f23ac97609aeba791#21d300687976ce1a7f1d1f2f23ac97609aeba791"
+dependencies = [
+ "pg-grammar-tables",
+]
+
+[[package]]
+name = "pg-parser"
+version = "0.0.0"
+source = "git+https://github.com/avinassh/pg_parser?rev=21d300687976ce1a7f1d1f2f23ac97609aeba791#21d300687976ce1a7f1d1f2f23ac97609aeba791"
+dependencies = [
+ "pg-ast",
+ "pg-grammar-tables",
+ "pg-lexer",
+]
+
+[[package]]
 name = "pg_query"
 version = "18.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7527,6 +7555,10 @@ name = "turso_pg_parser"
 version = "0.9.0-pre.10"
 dependencies = [
  "criterion",
+ "pg-ast",
+ "pg-grammar-tables",
+ "pg-lexer",
+ "pg-parser",
  "pg_query",
  "phf",
  "thiserror 2.0.16",
