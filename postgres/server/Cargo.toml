@@ -29,5 +29,9 @@ turso_pg_catalog = { workspace = true }
 tempfile = { workspace = true }
 turso_pg_client = { workspace = true }
 
+[features]
+# See the feature with the same name in turso_pg_parser.
+pg_parser = ["turso_pg/pg_parser"]
+
 [lints]
 workspace = true

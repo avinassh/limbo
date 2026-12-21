@@ -59,6 +59,8 @@ io_uring = ["turso_core/io_uring"]
 mimalloc = ["dep:mimalloc"]
 # See the feature with the same name in turso_pg_parser.
 test_assign = ["turso_pg/test_assign"]
+# See the feature with the same name in turso_pg_parser.
+pg_parser = ["turso_pg/pg_parser", "turso_pg_server/pg_parser"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

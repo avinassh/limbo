@@ -47,3 +47,5 @@ io_memory_yield = ["turso_core/io_memory_yield"]
 io_uring = ["turso_core/io_uring"]
 win_iocp = ["turso_core/experimental_win_iocp"]
 pure-rust-crypto = ["turso_core/pure-rust-crypto"]
+# See the feature with the same name in turso_pg_parser.
+pg_parser = ["turso_pg/pg_parser"]

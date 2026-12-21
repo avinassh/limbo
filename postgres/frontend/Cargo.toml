@@ -47,6 +47,8 @@ turso_core = { workspace = true, features = ["allocation_metric", "io_memory_yie
 [features]
 # See the feature with the same name in turso_pg_parser.
 test_assign = ["turso_pg_parser/test_assign"]
+# See the feature with the same name in turso_pg_parser.
+pg_parser = ["turso_pg_parser/pg_parser"]
 
 [lints]
 workspace = true

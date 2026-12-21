@@ -22,3 +22,7 @@ tokio = { workspace = true, features = ["full"] }
 turso_core = { workspace = true, default-features = true, features = ["fs", "fts"] }
 # The tests create triggers with test_assign (see turso_pg_parser).
 turso_pg = { workspace = true, features = ["test_assign"] }
+
+[features]
+# See the feature with the same name in turso_pg_parser.
+pg_parser = ["turso_pg/pg_parser"]

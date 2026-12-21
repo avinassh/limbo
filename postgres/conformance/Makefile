@@ -27,7 +27,12 @@ TURSOPG := $(TARGET_ROOT)/$(TARGET_DIR)/tursopg
 PGDUMP_FUZZER := $(TARGET_ROOT)/$(FUZZER_TARGET_DIR)/pg-dump-fuzzer
 PGDUMP_PROFILE ?= compatible
 FUZZ_ARGS ?= --cases 100
-SQLTEST := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest-pg $(CARGO_PROFILE)
+# Cargo features for tursopg and the runner besides the defaults, such as
+# pg_parser, which parses with turso-pg-parser instead of pg_query
+# (postgres/parser/PG_PARSER_PORT.md): make run FEATURES=pg_parser
+FEATURES ?=
+COMMA := ,
+SQLTEST := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest-pg $(CARGO_PROFILE) $(if $(FEATURES),--features $(FEATURES))
 
 # Test corpora (relative to this directory)
 PG_TESTS := pg-sqltests
@@ -50,11 +55,11 @@ build: build-tursopg build-runner
 # Build the tursopg server binary, with the test_assign trigger function that
 # the tests use
 build-tursopg:
-	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg --features test_assign
+	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg --features test_assign$(if $(FEATURES),$(COMMA)$(FEATURES))
 
 # Build the sqltest runner
 build-runner:
-	cargo build --manifest-path $(RUNNER_DIR)/Cargo.toml $(CARGO_PROFILE)
+	cargo build --manifest-path $(RUNNER_DIR)/Cargo.toml $(CARGO_PROFILE) $(if $(FEATURES),--features $(FEATURES))
 
 # Check syntax of all test files
 check: build-runner
