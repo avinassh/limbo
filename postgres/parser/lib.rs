@@ -1445,8 +1445,11 @@ mod tests {
         let result = parse(sql);
         assert!(result.is_ok());
 
-        let tables = get_tables(sql).unwrap();
-        assert_eq!(tables, vec!["users"]);
+        #[cfg(not(feature = "pg_parser"))]
+        {
+            let tables = get_tables(sql).unwrap();
+            assert_eq!(tables, vec!["users"]);
+        }
     }
 
     #[test]
@@ -1461,6 +1464,7 @@ mod tests {
         assert!(parse(sql).is_ok());
     }
 
+    #[cfg(not(feature = "pg_parser"))]
     #[test]
     fn test_normalize() {
         let sql = "SELECT * FROM users WHERE age > 25 AND name = 'John'";

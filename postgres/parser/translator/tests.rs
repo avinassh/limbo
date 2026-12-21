@@ -2240,6 +2240,7 @@ fn test_explain_options_error() {
     }
 }
 
+#[cfg(not(feature = "pg_parser"))]
 #[test]
 fn test_explain_missing_statement_error() {
     let translator = PostgreSQLTranslator::new();
@@ -2257,6 +2258,23 @@ fn test_explain_missing_statement_error() {
             "expected missing statement error, got: {err}"
         );
     }
+}
+
+// The parser never gives an EXPLAIN without its statement, so the tree is
+// built by hand. pg_ast has no node without a variant, the protobuf
+// `Node { node: None }` that the test above also tries.
+#[cfg(feature = "pg_parser")]
+#[test]
+fn test_explain_missing_statement_error() {
+    let translator = PostgreSQLTranslator::new();
+    let mut tree = pg_ast::Ast::new("");
+    let explain = tree.alloc(pg_ast::ExplainStmt::default());
+    let explain = pg_ast::view::View::new(&tree, explain).unwrap();
+    let err = translator.translate_explain(explain).unwrap_err();
+    assert!(
+        err.to_string().contains("EXPLAIN missing statement"),
+        "expected missing statement error, got: {err}"
+    );
 }
 
 #[test]
@@ -2443,7 +2461,10 @@ fn test_refresh_materialized_view() {
     // REFRESH is intercepted in pg_dispatch, but the translator should not error
     // if it encounters it — it falls to the catch-all arm.
     // For this test, just verify parsing succeeds.
+    #[cfg(not(feature = "pg_parser"))]
     assert!(!parsed.protobuf.nodes().is_empty());
+    #[cfg(feature = "pg_parser")]
+    assert!(crate::first_statement(&parsed).is_some());
 }
 
 // -----------------------------------------------------------------------
