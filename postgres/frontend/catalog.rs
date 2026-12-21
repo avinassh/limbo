@@ -132,18 +132,15 @@ impl Dialect for PostgresDialect {
         let Ok(parse_result) = turso_pg_parser::parse(sql) else {
             return self.parse_internal(sql);
         };
-        let stmts = &parse_result.protobuf.stmts;
-        if stmts.is_empty() {
+        let starts = turso_pg_parser::statement_starts(&parse_result);
+        if starts.is_empty() {
             return Ok((None, sql.len()));
         }
         // The translator consumes the first statement only; report how many
         // input bytes it covers so multi-statement iteration can resume after
-        // it. pg_query records where the next statement starts, which also
+        // it. The parser records where the next statement starts, which also
         // accounts for the semicolon and any trailing whitespace in between.
-        let consumed = match stmts.get(1) {
-            Some(next) => next.stmt_location as usize,
-            None => sql.len(),
-        };
+        let consumed = starts.get(1).copied().unwrap_or(sql.len());
         let translator =
             turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
         match translator.translate_with_prereqs(&parse_result) {

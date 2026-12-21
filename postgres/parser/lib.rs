@@ -262,6 +262,17 @@ fn first_statement(parsed: &ParseResult) -> Option<&NodeEnum> {
     parsed.protobuf.stmts.first()?.stmt.as_ref()?.node.as_ref()
 }
 
+/// The byte offset in the source at which each statement of `parsed`
+/// starts, in order.
+pub fn statement_starts(parsed: &ParseResult) -> Vec<usize> {
+    parsed
+        .protobuf
+        .stmts
+        .iter()
+        .map(|stmt| usize::try_from(stmt.stmt_location).unwrap_or(0))
+        .collect()
+}
+
 /// Split a multi-statement SQL string into individual statements.
 /// Returns the individual statement strings (without trailing semicolons).
 ///
