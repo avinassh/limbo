@@ -5,6 +5,8 @@ use crate::names::{
     extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
 };
 use crate::ParseError;
+use pg_ast::view::{ListRef, View};
+use pg_ast::{ColumnDef, TypeName};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use turso_ast as ast;
@@ -92,19 +94,19 @@ impl PostgreSQLTranslator {
 
     pub(super) fn read_type_name(
         &self,
-        type_name: &pg_query::protobuf::TypeName,
+        type_name: View<'_, TypeName>,
     ) -> Result<WrittenType, ParseError> {
         self.read_type_name_as(type_name, TypeResolution::Existing)
     }
 
     pub(super) fn read_type_name_as(
         &self,
-        type_name: &pg_query::protobuf::TypeName,
+        type_name: View<'_, TypeName>,
         resolution: TypeResolution,
     ) -> Result<WrittenType, ParseError> {
-        let location = usize::try_from(type_name.location).ok();
-        let mut dimensions = type_name.array_bounds.len();
-        let base = match self.resolve(&type_name.names, location, resolution)? {
+        let location = usize::try_from(type_name.location()).ok();
+        let mut dimensions = type_name.array_bounds().len();
+        let base = match self.resolve(type_name.names(), location, resolution)? {
             Some(ResolvedTypeName::Scalar(key)) => key,
             Some(ResolvedTypeName::Array(key)) => {
                 if dimensions != 0 {
@@ -117,7 +119,7 @@ impl PostgreSQLTranslator {
                 key
             }
             None => {
-                let name = object_name(&type_name.names, is_default_schema, "type")?;
+                let name = object_name(type_name.names(), is_default_schema, "type")?;
                 let name = self.whole_key(name, location);
                 self.note_written_key(&name, location);
                 check_type_is_supported(&name, dimensions)?;
@@ -128,7 +130,7 @@ impl PostgreSQLTranslator {
             base,
             dimensions: dimensions as u32,
         };
-        if !type_name.typmods.is_empty() {
+        if !type_name.typmods().is_empty() {
             let modifiers = type_name_integer_typmods(type_name)?;
             self.check_type_modifiers(&written.sql_name(), &modifiers)?;
         }
@@ -137,11 +139,10 @@ impl PostgreSQLTranslator {
 
     pub(super) fn column_type_name(
         &self,
-        col_def: &pg_query::protobuf::ColumnDef,
+        col_def: View<'_, ColumnDef>,
     ) -> Result<String, ParseError> {
         let type_name = col_def
-            .type_name
-            .as_ref()
+            .type_name()
             .ok_or_else(|| ParseError::internal_error("column missing type"))?;
         Ok(self.read_type_name(type_name)?.sql_name())
     }
@@ -149,13 +150,13 @@ impl PostgreSQLTranslator {
     /// The offset of the name of the type that CREATE TYPE, CREATE DOMAIN or
     /// ALTER TYPE makes or changes.
     pub(super) fn statement_target_location(&self) -> Option<usize> {
-        crate::type_statement_target_location(self.type_naming.source.as_ref()?)
+        crate::type_statement_target_location(self.type_naming.source.as_deref()?)
     }
 
     /// The name of a type that a statement makes, changes or drops.
     pub(super) fn type_target_name(
         &self,
-        names: &[pg_query::protobuf::Node],
+        names: ListRef<'_>,
         location: Option<usize>,
         resolution: TypeResolution,
     ) -> Result<String, ParseError> {
@@ -174,7 +175,7 @@ impl PostgreSQLTranslator {
 
     fn resolve(
         &self,
-        names: &[pg_query::protobuf::Node],
+        names: ListRef<'_>,
         location: Option<usize>,
         resolution: TypeResolution,
     ) -> Result<Option<ResolvedTypeName>, ParseError> {

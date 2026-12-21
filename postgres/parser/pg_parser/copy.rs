@@ -1,4 +1,5 @@
-use pg_query::protobuf::{node::Node, Token};
+use pg_ast::view::NodeRef;
+use pg_grammar_tables::active::tok;
 
 use crate::ParseError;
 
@@ -11,7 +12,7 @@ pub struct CopyToStdout {
 
 pub fn parse_copy_to_stdout(sql: &str) -> Result<Option<CopyToStdout>, ParseError> {
     let parsed = crate::parse(sql)?;
-    if parsed.protobuf.stmts.len() > 1 {
+    if parsed.statements().len() > 1 {
         return Err(ParseError::sqlstate(
             turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             "expected one statement",
@@ -24,66 +25,65 @@ pub(crate) fn try_extract_copy_to_stdout(
     sql: &str,
     parsed: &crate::ParseResult,
 ) -> Result<Option<CopyToStdout>, ParseError> {
-    let Some(Node::CopyStmt(copy)) = crate::first_statement(parsed) else {
+    let Some(NodeRef::CopyStmt(copy)) = crate::first_statement(parsed) else {
         return Ok(None);
     };
-    if copy.is_from {
+    if copy.is_from() {
         return Ok(None);
     }
-    if parsed.protobuf.stmts.len() > 1 {
+    if parsed.statements().len() > 1 {
         return Err(ParseError::sqlstate(
             turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             "expected one statement",
         ));
     }
-    if copy.is_program {
+    if copy.is_program() {
         return Err(ParseError::not_supported("COPY TO PROGRAM"));
     }
-    if !copy.filename.is_empty() {
+    if copy.filename().is_some_and(|filename| !filename.is_empty()) {
         return Err(ParseError::sqlstate(
             turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             "COPY TO only supports STDOUT",
         )
         .with_hint("Use COPY ... TO STDOUT and write the file in the client (psql \\copy)."));
     }
-    let table = copy.relation.as_ref().ok_or_else(|| {
+    let table = copy.relation().ok_or_else(|| {
         ParseError::sqlstate(
             turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             "COPY TO STDOUT only supports a table, not a query",
         )
     })?;
-    // pg_query's protobuf represents both TO STDOUT (a null filename in PostgreSQL)
-    // and TO '' as an empty string. Scan the SQL to reject the empty filename
-    // instead of treating it as STDOUT.
-    let scanned = pg_query::scan(sql).map_err(|error| ParseError::PgQuery(error.into()))?;
+    // The tree tells TO '' (an empty file name) from TO STDOUT (none), but
+    // not TO STDOUT from TO STDIN: gram.y's copy_file_name gives both a
+    // NULL file name. The token after TO tells them apart.
+    let scanned = crate::scan(sql)?;
     let destination = scanned
-        .tokens
+        .tokens()
         .iter()
-        .map(|token| token.token())
-        .filter(|token| !matches!(token, Token::SqlComment | Token::CComment))
-        .skip_while(|token| *token != Token::To)
+        .map(|token| token.code)
+        .skip_while(|code| *code != tok::TO)
         .nth(1);
-    if destination != Some(Token::Stdout) {
+    if destination != Some(tok::STDOUT) {
         return Err(ParseError::sqlstate(
             turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             "COPY TO only supports STDOUT",
         ));
     }
-    if !table.catalogname.is_empty() {
+    if table.catalogname().is_some() {
         return Err(ParseError::sqlstate(
             turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
             "COPY cannot name another database",
         ));
     }
     let mut format_seen = false;
-    for option in &copy.options {
-        let Some(Node::DefElem(option)) = &option.node else {
+    for option in copy.options() {
+        let Some(NodeRef::DefElem(option)) = option else {
             unreachable!("COPY options are DefElem nodes");
         };
-        if option.defname != "format" {
+        if option.defname() != Some("format") {
             return Err(ParseError::not_supported(format!(
                 "COPY TO STDOUT option '{}'",
-                option.defname
+                option.defname().unwrap_or_default()
             )));
         }
         if format_seen {
@@ -92,8 +92,8 @@ pub(crate) fn try_extract_copy_to_stdout(
             ));
         }
         format_seen = true;
-        match option.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
-            Some(Node::String(format)) if format.sval == "text" => {}
+        match option.arg() {
+            Some(NodeRef::String(format)) if format.sval() == "text" => {}
             _ => {
                 return Err(ParseError::sqlstate(
                     turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -102,22 +102,25 @@ pub(crate) fn try_extract_copy_to_stdout(
             }
         }
     }
-    let mut columns = Vec::with_capacity(copy.attlist.len());
-    for column in &copy.attlist {
-        let Some(Node::String(column)) = &column.node else {
+    let mut columns = Vec::with_capacity(copy.attlist().len());
+    for column in copy.attlist() {
+        let Some(NodeRef::String(column)) = column else {
             unreachable!("COPY column names are String nodes");
         };
-        if columns.contains(&column.sval) {
+        if columns.iter().any(|seen| seen == column.sval()) {
             return Err(ParseError::sqlstate(
                 turso_pg_catalog::errcodes::ERRCODE_DUPLICATE_COLUMN,
-                format!("COPY column '{}' was specified more than once", column.sval),
+                format!(
+                    "COPY column '{}' was specified more than once",
+                    column.sval()
+                ),
             ));
         }
-        columns.push(column.sval.clone());
+        columns.push(column.sval().to_string());
     }
     Ok(Some(CopyToStdout {
-        schema: (!table.schemaname.is_empty()).then(|| table.schemaname.clone()),
-        table: table.relname.clone(),
+        schema: table.schemaname().map(str::to_string),
+        table: table.relname().unwrap_or_default().to_string(),
         columns,
     }))
 }

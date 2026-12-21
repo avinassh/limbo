@@ -1,7 +1,6 @@
-use pg_query::{
-    protobuf::{DiscardMode, ObjectType, TransactionStmtKind, VariableSetKind},
-    NodeEnum, ParseResult,
-};
+use crate::ParseResult;
+use pg_ast::view::NodeRef;
+use pg_ast::{DiscardMode, ObjectType, TransactionStmtKind, VariableSetKind};
 
 /// The line that reports what a statement did when it completes, such as
 /// `INSERT 0 3` or `CREATE TABLE`.
@@ -96,16 +95,16 @@ impl CommandTag {
             return Self::Unknown;
         };
         match stmt {
-            NodeEnum::InsertStmt(_) => Self::Insert,
-            NodeEnum::UpdateStmt(_) => Self::Update,
-            NodeEnum::DeleteStmt(_) => Self::Delete,
-            NodeEnum::MergeStmt(_) => Self::Merge,
-            NodeEnum::SelectStmt(_) => Self::Select,
-            NodeEnum::CopyStmt(_) => Self::Copy,
+            NodeRef::InsertStmt(_) => Self::Insert,
+            NodeRef::UpdateStmt(_) => Self::Update,
+            NodeRef::DeleteStmt(_) => Self::Delete,
+            NodeRef::MergeStmt(_) => Self::Merge,
+            NodeRef::SelectStmt(_) => Self::Select,
+            NodeRef::CopyStmt(_) => Self::Copy,
             // CREATE TABLE AS and CREATE MATERIALIZED VIEW report the rows they
             // inserted as SELECT, unless WITH NO DATA skips the insert.
-            NodeEnum::CreateTableAsStmt(create) => {
-                if !create.into.as_ref().is_some_and(|into| into.skip_data) {
+            NodeRef::CreateTableAsStmt(create) => {
+                if !create.into().is_some_and(|into| into.skip_data()) {
                     Self::Select
                 } else if create.objtype() == ObjectType::ObjectMatview {
                     Self::CreateMaterializedView
@@ -113,7 +112,7 @@ impl CommandTag {
                     Self::CreateTableAs
                 }
             }
-            NodeEnum::TransactionStmt(txn) => match txn.kind() {
+            NodeRef::TransactionStmt(txn) => match txn.kind() {
                 TransactionStmtKind::TransStmtBegin => Self::Begin,
                 TransactionStmtKind::TransStmtStart => Self::StartTransaction,
                 TransactionStmtKind::TransStmtCommit => Self::Commit,
@@ -124,61 +123,59 @@ impl CommandTag {
                 TransactionStmtKind::TransStmtPrepare => Self::PrepareTransaction,
                 TransactionStmtKind::TransStmtCommitPrepared => Self::CommitPrepared,
                 TransactionStmtKind::TransStmtRollbackPrepared => Self::RollbackPrepared,
-                TransactionStmtKind::Undefined => Self::Unknown,
             },
-            NodeEnum::CreateStmt(_) => Self::CreateTable,
-            NodeEnum::CreateSchemaStmt(_) => Self::CreateSchema,
-            NodeEnum::ViewStmt(_) => Self::CreateView,
-            NodeEnum::IndexStmt(_) => Self::CreateIndex,
-            NodeEnum::CreateSeqStmt(_) => Self::CreateSequence,
-            NodeEnum::CreateEnumStmt(_) | NodeEnum::CompositeTypeStmt(_) => Self::CreateType,
-            NodeEnum::CreateDomainStmt(_) => Self::CreateDomain,
-            NodeEnum::CreateTrigStmt(_) => Self::CreateTrigger,
-            NodeEnum::CreateFunctionStmt(function) if function.is_procedure => {
+            NodeRef::CreateStmt(_) => Self::CreateTable,
+            NodeRef::CreateSchemaStmt(_) => Self::CreateSchema,
+            NodeRef::ViewStmt(_) => Self::CreateView,
+            NodeRef::IndexStmt(_) => Self::CreateIndex,
+            NodeRef::CreateSeqStmt(_) => Self::CreateSequence,
+            NodeRef::CreateEnumStmt(_) | NodeRef::CompositeTypeStmt(_) => Self::CreateType,
+            NodeRef::CreateDomainStmt(_) => Self::CreateDomain,
+            NodeRef::CreateTrigStmt(_) => Self::CreateTrigger,
+            NodeRef::CreateFunctionStmt(function) if function.is_procedure() => {
                 Self::CreateProcedure
             }
-            NodeEnum::CreateFunctionStmt(_) => Self::CreateFunction,
-            NodeEnum::CreateExtensionStmt(_) => Self::CreateExtension,
-            NodeEnum::CreatePolicyStmt(_) => Self::CreatePolicy,
-            NodeEnum::CreateRoleStmt(_) => Self::CreateRole,
-            NodeEnum::AlterRoleStmt(_) => Self::AlterRole,
-            NodeEnum::DropRoleStmt(_) => Self::DropRole,
-            NodeEnum::AlterSeqStmt(_) => Self::AlterSequence,
-            NodeEnum::AlterEnumStmt(_) => Self::AlterType,
-            NodeEnum::AlterDomainStmt(_) => Self::AlterDomain,
-            NodeEnum::AlterTableStmt(alter) => Self::alter(alter.objtype()),
+            NodeRef::CreateFunctionStmt(_) => Self::CreateFunction,
+            NodeRef::CreateExtensionStmt(_) => Self::CreateExtension,
+            NodeRef::CreatePolicyStmt(_) => Self::CreatePolicy,
+            NodeRef::CreateRoleStmt(_) => Self::CreateRole,
+            NodeRef::AlterRoleStmt(_) => Self::AlterRole,
+            NodeRef::DropRoleStmt(_) => Self::DropRole,
+            NodeRef::AlterSeqStmt(_) => Self::AlterSequence,
+            NodeRef::AlterEnumStmt(_) => Self::AlterType,
+            NodeRef::AlterDomainStmt(_) => Self::AlterDomain,
+            NodeRef::AlterTableStmt(alter) => Self::alter(alter.objtype()),
             // Renaming a column alters the relation that has it.
-            NodeEnum::RenameStmt(rename) => Self::alter(match rename.rename_type() {
+            NodeRef::RenameStmt(rename) => Self::alter(match rename.rename_type() {
                 ObjectType::ObjectColumn => rename.relation_type(),
                 object => object,
             }),
-            NodeEnum::DropStmt(drop) => Self::drop(drop.remove_type()),
-            NodeEnum::TruncateStmt(_) => Self::TruncateTable,
-            NodeEnum::CommentStmt(_) => Self::Comment,
-            NodeEnum::GrantStmt(grant) if grant.is_grant => Self::Grant,
-            NodeEnum::GrantStmt(_) => Self::Revoke,
-            NodeEnum::GrantRoleStmt(grant) if grant.is_grant => Self::GrantRole,
-            NodeEnum::GrantRoleStmt(_) => Self::RevokeRole,
-            NodeEnum::VariableSetStmt(set) => match set.kind() {
+            NodeRef::DropStmt(drop) => Self::drop(drop.remove_type()),
+            NodeRef::TruncateStmt(_) => Self::TruncateTable,
+            NodeRef::CommentStmt(_) => Self::Comment,
+            NodeRef::GrantStmt(grant) if grant.is_grant() => Self::Grant,
+            NodeRef::GrantStmt(_) => Self::Revoke,
+            NodeRef::GrantRoleStmt(grant) if grant.is_grant() => Self::GrantRole,
+            NodeRef::GrantRoleStmt(_) => Self::RevokeRole,
+            NodeRef::VariableSetStmt(set) => match set.kind() {
                 VariableSetKind::VarReset | VariableSetKind::VarResetAll => Self::Reset,
                 _ => Self::Set,
             },
-            NodeEnum::VariableShowStmt(_) => Self::Show,
-            NodeEnum::DiscardStmt(discard) => match discard.target() {
+            NodeRef::VariableShowStmt(_) => Self::Show,
+            NodeRef::DiscardStmt(discard) => match discard.target() {
                 DiscardMode::DiscardAll => Self::DiscardAll,
                 DiscardMode::DiscardPlans => Self::DiscardPlans,
                 DiscardMode::DiscardSequences => Self::DiscardSequences,
                 DiscardMode::DiscardTemp => Self::DiscardTemp,
-                DiscardMode::Undefined => Self::Unknown,
             },
-            NodeEnum::PrepareStmt(_) => Self::Prepare,
-            NodeEnum::DeallocateStmt(deallocate) if deallocate.isall => Self::DeallocateAll,
-            NodeEnum::DeallocateStmt(_) => Self::Deallocate,
-            NodeEnum::LockStmt(_) => Self::LockTable,
-            NodeEnum::RefreshMatViewStmt(_) => Self::RefreshMaterializedView,
-            NodeEnum::ExplainStmt(_) => Self::Explain,
-            NodeEnum::VacuumStmt(vacuum) if vacuum.is_vacuumcmd => Self::Vacuum,
-            NodeEnum::VacuumStmt(_) => Self::Analyze,
+            NodeRef::PrepareStmt(_) => Self::Prepare,
+            NodeRef::DeallocateStmt(deallocate) if deallocate.isall() => Self::DeallocateAll,
+            NodeRef::DeallocateStmt(_) => Self::Deallocate,
+            NodeRef::LockStmt(_) => Self::LockTable,
+            NodeRef::RefreshMatViewStmt(_) => Self::RefreshMaterializedView,
+            NodeRef::ExplainStmt(_) => Self::Explain,
+            NodeRef::VacuumStmt(vacuum) if vacuum.is_vacuumcmd() => Self::Vacuum,
+            NodeRef::VacuumStmt(_) => Self::Analyze,
             _ => Self::Unknown,
         }
     }

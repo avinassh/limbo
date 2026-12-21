@@ -2,8 +2,13 @@
 //! `pg_input_is_valid`, read with PostgreSQL's grammar.
 
 use crate::ParseError;
-use pg_query::protobuf::{a_const, node::Node, Token, TypeName};
+use pg_ast::view::a_const::Val;
+use pg_ast::view::{NodeRef, View};
+use pg_ast::TypeName;
 use turso_pg_catalog::errcodes::ERRCODE_SYNTAX_ERROR;
+
+const LPAREN: pg_grammar_tables::TokenCode = b'(' as pg_grammar_tables::TokenCode;
+const RPAREN: pg_grammar_tables::TokenCode = b')' as pg_grammar_tables::TokenCode;
 
 /// A type name as PostgreSQL's grammar reads it. The grammar turns the SQL
 /// spellings into the name of the pg_type row: `integer` is `int4`,
@@ -46,30 +51,28 @@ pub fn parse_type_name(text: &str) -> Result<WrittenTypeName, ParseError> {
         return Err(invalid());
     }
     let parsed = crate::parse(&format!("SELECT CAST(NULL AS {text})")).map_err(|_| invalid())?;
-    let [statement] = parsed.protobuf.stmts.as_slice() else {
+    let statements: Vec<_> = parsed.statements().collect();
+    let [statement] = statements.as_slice() else {
         return Err(invalid());
     };
-    let Some(Node::SelectStmt(select)) = statement.stmt.as_ref().and_then(|s| s.node.as_ref())
-    else {
+    let Some(NodeRef::SelectStmt(select)) = statement.stmt() else {
         return Err(invalid());
     };
-    let [target] = select.target_list.as_slice() else {
+    let targets: Vec<_> = select.target_list().iter().collect();
+    let [Some(NodeRef::ResTarget(target))] = targets.as_slice() else {
         return Err(invalid());
     };
-    let Some(Node::ResTarget(target)) = target.node.as_ref() else {
-        return Err(invalid());
-    };
-    let Some(Node::TypeCast(cast)) = target.val.as_ref().and_then(|val| val.node.as_ref()) else {
+    let Some(NodeRef::TypeCast(cast)) = target.val() else {
         return Err(invalid());
     };
     let is_null_constant = matches!(
-        cast.arg.as_ref().and_then(|arg| arg.node.as_ref()),
-        Some(Node::AConst(constant)) if constant.isnull
+        cast.arg(),
+        Some(NodeRef::AConst(constant)) if constant.isnull()
     );
-    let Some(type_name) = cast.type_name.as_ref() else {
+    let Some(type_name) = cast.type_name() else {
         return Err(invalid());
     };
-    if !is_null_constant || type_name.setof || type_name.pct_type {
+    if !is_null_constant || type_name.setof() || type_name.pct_type() {
         return Err(invalid());
     }
     let mut written = written_type_name(type_name).ok_or_else(invalid)?;
@@ -82,10 +85,10 @@ pub fn parse_type_name(text: &str) -> Result<WrittenTypeName, ParseError> {
 /// None when the scanner of PostgreSQL cannot read `text`.
 fn closes_a_parenthesis_it_did_not_open(text: &str) -> Option<bool> {
     let mut depth = 0i32;
-    for token in pg_query::scan(text).ok()?.tokens {
-        match token.token() {
-            Token::Ascii40 => depth += 1,
-            Token::Ascii41 => depth -= 1,
+    for token in crate::scan(text).ok()?.tokens() {
+        match token.code {
+            LPAREN => depth += 1,
+            RPAREN => depth -= 1,
             _ => {}
         }
         if depth < 0 {
@@ -102,12 +105,12 @@ fn names_pg_catalog(text: &str) -> bool {
         .is_some_and(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
 }
 
-pub(crate) fn written_type_name(type_name: &TypeName) -> Option<WrittenTypeName> {
+pub(crate) fn written_type_name(type_name: View<'_, TypeName>) -> Option<WrittenTypeName> {
     let mut names = type_name
-        .names
+        .names()
         .iter()
-        .map(|name| match name.node.as_ref() {
-            Some(Node::String(name)) => Some(name.sval.clone()),
+        .map(|name| match name {
+            Some(NodeRef::String(name)) => Some(name.sval().to_string()),
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
@@ -117,11 +120,11 @@ pub(crate) fn written_type_name(type_name: &TypeName) -> Option<WrittenTypeName>
         return None;
     }
     let modifiers = type_name
-        .typmods
+        .typmods()
         .iter()
-        .map(|modifier| match modifier.node.as_ref() {
-            Some(Node::AConst(constant)) => match constant.val.as_ref() {
-                Some(a_const::Val::Ival(integer)) => Some(i64::from(integer.ival)),
+        .map(|modifier| match modifier {
+            Some(NodeRef::AConst(constant)) => match constant.val() {
+                Some(Val::Ival(integer)) => Some(i64::from(integer)),
                 _ => None,
             },
             _ => None,
@@ -131,7 +134,7 @@ pub(crate) fn written_type_name(type_name: &TypeName) -> Option<WrittenTypeName>
         schema,
         name,
         modifiers,
-        array_dimensions: u32::try_from(type_name.array_bounds.len()).ok()?,
+        array_dimensions: u32::try_from(type_name.array_bounds().len()).ok()?,
     })
 }
 

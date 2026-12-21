@@ -2,10 +2,11 @@
 //! name such as `public.t` is a list of string nodes, one for each part.
 
 use crate::ParseError;
+use pg_ast::view::{ListRef, NodeRef};
 use turso_pg_catalog::errcodes::ERRCODE_INVALID_SCHEMA_NAME;
 
 pub(crate) fn object_name(
-    names: &[pg_query::protobuf::Node],
+    names: ListRef<'_>,
     allowed_schema: fn(&str) -> bool,
     kind: &str,
 ) -> Result<String, ParseError> {
@@ -25,20 +26,16 @@ pub(crate) fn object_name(
         })
 }
 
-pub(crate) fn extract_key_columns(
-    keys: &[pg_query::protobuf::Node],
-) -> Result<Vec<String>, ParseError> {
-    use pg_query::protobuf::node::Node;
-
+pub(crate) fn extract_key_columns(keys: ListRef<'_>) -> Result<Vec<String>, ParseError> {
     let mut cols = Vec::new();
     for key_node in keys {
-        let Some(Node::String(s)) = &key_node.node else {
+        let Some(NodeRef::String(s)) = key_node else {
             return Err(ParseError::sqlstate(
                 turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
                 "expected a name",
             ));
         };
-        cols.push(s.sval.clone());
+        cols.push(s.sval().to_string());
     }
     Ok(cols)
 }

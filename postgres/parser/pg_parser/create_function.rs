@@ -9,11 +9,11 @@
 use crate::cmdtag::CommandTag;
 use crate::names::extract_key_columns;
 use crate::{FunctionTypeUse, ParseError};
-use pg_query::protobuf::{
-    node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode, TypeName,
+use pg_ast::view::{ListRef, NodeRef, View};
+use pg_ast::{
+    CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode, TypeName,
     VariableSetKind,
 };
-use pg_query::NodeEnum;
 use std::collections::HashMap;
 use turso_pg_catalog::errcodes::{
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_FUNCTION_DEFINITION,
@@ -28,24 +28,24 @@ use turso_pg_catalog::errcodes::{
 /// the build constant FUNC_MAX_ARGS.
 const FUNC_MAX_ARGS: usize = 100;
 
-pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), ParseError> {
-    if stmt.is_procedure {
+pub(crate) fn check_create_function(stmt: View<'_, CreateFunctionStmt>) -> Result<(), ParseError> {
+    if stmt.is_procedure() {
         return Err(ParseError::not_supported("CREATE PROCEDURE"));
     }
-    if extract_key_columns(&stmt.funcname)?.len() > 2 {
+    if extract_key_columns(stmt.funcname())?.len() > 2 {
         return Err(ParseError::not_supported("a cross-database reference"));
     }
-    let options = function_options(&stmt.options)?;
+    let options = function_options(stmt.options())?;
     let language = function_language(&options, stmt)?;
     let is_sql = language == "sql";
     let parameters = function_parameters(stmt)?;
     let mut parameter_types = Vec::with_capacity(parameters.len());
     for (position, parameter) in parameters.iter().enumerate() {
-        parameter_types.push(check_parameter_type(parameter, is_sql)?);
-        check_parameter_name(parameter, &parameters[..position])?;
+        parameter_types.push(check_parameter_type(*parameter, is_sql)?);
+        check_parameter_name(*parameter, &parameters[..position])?;
     }
     let result_type = check_result_type(stmt, &parameters, &parameter_types, is_sql)?;
-    let returns_set = stmt.return_type.as_ref().is_some_and(|t| t.setof);
+    let returns_set = stmt.return_type().is_some_and(|t| t.setof());
     if options.contains_key("rows") && !returns_set {
         return Err(ParseError::sqlstate(
             ERRCODE_INVALID_PARAMETER_VALUE,
@@ -70,8 +70,8 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     if !is_sql {
         return Err(ParseError::not_supported(format!("LANGUAGE {language}")));
     }
-    match stmt.sql_body.as_ref().and_then(|body| body.node.as_ref()) {
-        Some(Node::ReturnStmt(_)) => {
+    match stmt.sql_body() {
+        Some(NodeRef::ReturnStmt(_)) => {
             return Err(ParseError::not_supported("a RETURN function body"))
         }
         Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
@@ -87,31 +87,32 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
         check_body_statements(statements)?;
     }
     for (parameter, class) in parameters.iter().zip(&parameter_types) {
-        check_parameter_features(parameter, class)?;
+        check_parameter_features(*parameter, class)?;
     }
     if let Some(class) = &result_type {
         check_result_features(stmt, class)?;
     }
-    check_option_features(&stmt.options, !parameters.is_empty())
+    check_option_features(stmt.options(), !parameters.is_empty())
 }
 
 /// The options of CREATE FUNCTION by name, such as `language` or
 /// `volatility`. SET options are left out: there can be several.
-fn function_options(
-    options: &[pg_query::protobuf::Node],
-) -> Result<HashMap<&str, &DefElem>, ParseError> {
+fn function_options(options: ListRef<'_>) -> Result<HashMap<&str, View<'_, DefElem>>, ParseError> {
     let mut by_name = HashMap::new();
     for def in def_elems(options)? {
-        if def.defname == "set" {
+        if def.defname() == Some("set") {
             continue;
         }
-        if by_name.insert(def.defname.as_str(), def).is_some() {
+        if by_name
+            .insert(def.defname().unwrap_or_default(), def)
+            .is_some()
+        {
             return Err(ParseError::conflicting_options());
         }
     }
     for (name, clause) in [("cost", "COST"), ("rows", "ROWS")] {
         if let Some(def) = by_name.get(name) {
-            if numeric_value(def)? <= 0.0 {
+            if numeric_value(*def)? <= 0.0 {
                 return Err(ParseError::sqlstate(
                     ERRCODE_INVALID_PARAMETER_VALUE,
                     format!("{clause} must be positive"),
@@ -122,7 +123,7 @@ fn function_options(
     // PostgreSQL's interpret_func_parallel compares the word as the grammar
     // gives it, which is in lowercase unless it is in quotes.
     if let Some(def) = by_name.get("parallel") {
-        if !matches!(string_value(def)?, "safe" | "restricted" | "unsafe") {
+        if !matches!(string_value(*def)?, "safe" | "restricted" | "unsafe") {
             return Err(ParseError::syntax_error(
                 "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE",
             ));
@@ -131,11 +132,11 @@ fn function_options(
     Ok(by_name)
 }
 
-fn def_elems(options: &[pg_query::protobuf::Node]) -> Result<Vec<&DefElem>, ParseError> {
+fn def_elems(options: ListRef<'_>) -> Result<Vec<View<'_, DefElem>>, ParseError> {
     options
         .iter()
-        .map(|option| match &option.node {
-            Some(Node::DefElem(def)) => Ok(def.as_ref()),
+        .map(|option| match option {
+            Some(NodeRef::DefElem(def)) => Ok(def),
             _ => Err(ParseError::internal_error(
                 "expected a function option".to_string(),
             )),
@@ -143,18 +144,18 @@ fn def_elems(options: &[pg_query::protobuf::Node]) -> Result<Vec<&DefElem>, Pars
         .collect()
 }
 
-fn numeric_value(def: &DefElem) -> Result<f64, ParseError> {
-    match def.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
-        Some(Node::Integer(integer)) => Ok(integer.ival as f64),
-        Some(Node::Float(float)) => float.fval.parse().map_err(|_| {
+fn numeric_value(def: View<'_, DefElem>) -> Result<f64, ParseError> {
+    match def.arg() {
+        Some(NodeRef::Integer(integer)) => Ok(integer.ival() as f64),
+        Some(NodeRef::Float(float)) => float.fval().parse().map_err(|_| {
             ParseError::sqlstate(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
-                format!("invalid number: {}", float.fval),
+                format!("invalid number: {}", float.fval()),
             )
         }),
         _ => Err(ParseError::internal_error(format!(
             "{} requires a numeric value",
-            def.defname.to_uppercase()
+            def.defname().unwrap_or_default().to_uppercase()
         ))),
     }
 }
@@ -162,11 +163,11 @@ fn numeric_value(def: &DefElem) -> Result<f64, ParseError> {
 /// The function's language. Without a LANGUAGE clause, a function whose body
 /// is written in SQL (RETURN or BEGIN ATOMIC) is in language `sql`.
 fn function_language(
-    options: &HashMap<&str, &DefElem>,
-    stmt: &CreateFunctionStmt,
+    options: &HashMap<&str, View<'_, DefElem>>,
+    stmt: View<'_, CreateFunctionStmt>,
 ) -> Result<String, ParseError> {
     let Some(def) = options.get("language") else {
-        if stmt.sql_body.is_some() {
+        if stmt.sql_body().is_some() {
             return Ok("sql".to_string());
         }
         return Err(ParseError::sqlstate(
@@ -174,7 +175,7 @@ fn function_language(
             "no language specified".to_string(),
         ));
     };
-    let language = string_value(def)?;
+    let language = string_value(*def)?;
     if !matches!(language, "sql" | "plpgsql" | "c" | "internal") {
         return Err(ParseError::sqlstate(
             ERRCODE_UNDEFINED_OBJECT,
@@ -184,21 +185,23 @@ fn function_language(
     Ok(language.to_string())
 }
 
-fn string_value(def: &DefElem) -> Result<&str, ParseError> {
-    match def.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
-        Some(Node::String(string)) => Ok(&string.sval),
+fn string_value(def: View<'_, DefElem>) -> Result<&str, ParseError> {
+    match def.arg() {
+        Some(NodeRef::String(string)) => Ok(string.sval()),
         _ => Err(ParseError::internal_error(format!(
             "{} requires a name",
-            def.defname.to_uppercase()
+            def.defname().unwrap_or_default().to_uppercase()
         ))),
     }
 }
 
-fn function_parameters(stmt: &CreateFunctionStmt) -> Result<Vec<&FunctionParameter>, ParseError> {
-    stmt.parameters
+fn function_parameters(
+    stmt: View<'_, CreateFunctionStmt>,
+) -> Result<Vec<View<'_, FunctionParameter>>, ParseError> {
+    stmt.parameters()
         .iter()
-        .map(|node| match &node.node {
-            Some(Node::FunctionParameter(parameter)) => Ok(parameter.as_ref()),
+        .map(|node| match node {
+            Some(NodeRef::FunctionParameter(parameter)) => Ok(parameter),
             _ => Err(ParseError::internal_error(
                 "expected a function parameter".to_string(),
             )),
@@ -209,12 +212,11 @@ fn function_parameters(stmt: &CreateFunctionStmt) -> Result<Vec<&FunctionParamet
 /// The class of a parameter's type, or PostgreSQL's error for a type that a
 /// parameter cannot have.
 fn check_parameter_type(
-    parameter: &FunctionParameter,
+    parameter: View<'_, FunctionParameter>,
     is_sql: bool,
 ) -> Result<TypeClass, ParseError> {
     let type_name = parameter
-        .arg_type
-        .as_ref()
+        .arg_type()
         .ok_or_else(|| ParseError::internal_error("function parameter without a type"))?;
     match classify_type(type_name)? {
         TypeClass::Pseudo(name) if is_sql => Err(ParseError::sqlstate(
@@ -225,7 +227,7 @@ fn check_parameter_type(
             schema,
             name,
             full_name: type_name_text(type_name)?,
-            is_array: !type_name.array_bounds.is_empty(),
+            is_array: !type_name.array_bounds().is_empty(),
             used_as: FunctionTypeUse::Parameter,
         }),
         class => Ok(class),
@@ -236,14 +238,14 @@ fn check_parameter_type(
 /// without a result type or with a type that a result cannot have. A
 /// function with OUT parameters can leave out its result type.
 fn check_result_type(
-    stmt: &CreateFunctionStmt,
-    parameters: &[&FunctionParameter],
+    stmt: View<'_, CreateFunctionStmt>,
+    parameters: &[View<'_, FunctionParameter>],
     parameter_types: &[TypeClass],
     is_sql: bool,
 ) -> Result<Option<TypeClass>, ParseError> {
     let invalid =
         |message: String| ParseError::sqlstate(ERRCODE_INVALID_FUNCTION_DEFINITION, message);
-    let Some(type_name) = &stmt.return_type else {
+    let Some(type_name) = stmt.return_type() else {
         if parameters
             .iter()
             .any(|parameter| is_output(parameter.mode()))
@@ -276,8 +278,8 @@ fn check_result_type(
             schema,
             name,
             full_name: type_name_text(type_name)?,
-            is_array: !type_name.array_bounds.is_empty(),
-            used_as: if type_name.setof {
+            is_array: !type_name.array_bounds().is_empty(),
+            used_as: if type_name.setof() {
                 FunctionTypeUse::SetofResult
             } else {
                 FunctionTypeUse::Result
@@ -299,72 +301,67 @@ fn is_output(mode: FunctionParameterMode) -> bool {
 /// The text of the function body, or PostgreSQL's error for a function
 /// without a body or with two.
 fn function_body<'a>(
-    options: &HashMap<&str, &'a DefElem>,
-    stmt: &CreateFunctionStmt,
+    options: &HashMap<&str, View<'a, DefElem>>,
+    stmt: View<'_, CreateFunctionStmt>,
     is_sql: bool,
 ) -> Result<Option<&'a str>, ParseError> {
     let invalid = |message: &str| {
         ParseError::sqlstate(ERRCODE_INVALID_FUNCTION_DEFINITION, message.to_string())
     };
     let Some(as_item) = options.get("as") else {
-        if stmt.sql_body.is_none() {
+        if stmt.sql_body().is_none() {
             return Err(invalid("no function body specified"));
         }
         return Ok(None);
     };
-    if stmt.sql_body.is_some() {
+    if stmt.sql_body().is_some() {
         return Err(invalid("duplicate function body specified"));
     }
-    let Some(Node::List(items)) = as_item.arg.as_ref().and_then(|arg| arg.node.as_ref()) else {
+    let Some(NodeRef::List(items)) = as_item.arg() else {
         return Err(ParseError::internal_error(
             "AS requires a function body".to_string(),
         ));
     };
-    let body = match items.items.as_slice() {
+    let items: Vec<_> = items.items().iter().collect();
+    let body = match items.as_slice() {
         [item] => item,
         [item, _] if !is_sql => item,
         _ => return Err(invalid("only one AS item needed for language \"sql\"")),
     };
-    match &body.node {
-        Some(Node::String(body)) => Ok(Some(&body.sval)),
+    match body {
+        Some(NodeRef::String(body)) => Ok(Some(body.sval())),
         _ => Err(ParseError::internal_error(
             "AS requires a function body".to_string(),
         )),
     }
 }
 
-fn parse_body(body: &str) -> Result<pg_query::ParseResult, ParseError> {
-    pg_query::parse(body, pg_query::ParserOptions::DEFAULT).map_err(|error| {
-        ParseError::sqlstate(
-            ERRCODE_SYNTAX_ERROR,
-            match error {
-                pg_query::Error::Parse(message) => message,
-                error => error.to_string(),
-            },
-        )
-    })
+fn parse_body(body: &str) -> Result<crate::ParseResult, ParseError> {
+    crate::parse(body)
+        .map_err(|error| ParseError::sqlstate(ERRCODE_SYNTAX_ERROR, error.to_string()))
 }
 
 /// Rejects a body that is not a single query.
-fn check_body_statements(statements: &pg_query::ParseResult) -> Result<(), ParseError> {
-    let [statement] = statements.protobuf.stmts.as_slice() else {
-        if statements.protobuf.stmts.is_empty() {
+fn check_body_statements(statements: &crate::ParseResult) -> Result<(), ParseError> {
+    let raw: Vec<_> = statements.statements().collect();
+    let [statement] = raw.as_slice() else {
+        if raw.is_empty() {
             return Ok(());
         }
         return Err(ParseError::not_supported(
             "a function body with several statements",
         ));
     };
-    match statement.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
-        Some(NodeEnum::SelectStmt(select)) if select.into_clause.is_none() => Ok(()),
-        Some(NodeEnum::SelectStmt(_)) => {
+    match statement.stmt() {
+        Some(NodeRef::SelectStmt(select)) if select.into_clause().is_none() => Ok(()),
+        Some(NodeRef::SelectStmt(_)) => {
             Err(ParseError::not_supported("SELECT INTO in a function body"))
         }
         Some(
-            NodeEnum::InsertStmt(_)
-            | NodeEnum::UpdateStmt(_)
-            | NodeEnum::DeleteStmt(_)
-            | NodeEnum::MergeStmt(_),
+            NodeRef::InsertStmt(_)
+            | NodeRef::UpdateStmt(_)
+            | NodeRef::DeleteStmt(_)
+            | NodeRef::MergeStmt(_),
         ) => Err(ParseError::not_supported(
             "a data-modifying statement in a function body",
         )),
@@ -382,13 +379,13 @@ fn check_body_statements(statements: &pg_query::ParseResult) -> Result<(), Parse
 /// the list, as interpret_function_parameter_list of PostgreSQL does. An
 /// input parameter and an output parameter can have the same name.
 fn check_parameter_name(
-    parameter: &FunctionParameter,
-    earlier: &[&FunctionParameter],
+    parameter: View<'_, FunctionParameter>,
+    earlier: &[View<'_, FunctionParameter>],
 ) -> Result<(), ParseError> {
-    if parameter.name.is_empty() {
+    if parameter.name().unwrap_or_default().is_empty() {
         return Ok(());
     }
-    let is_input_only = |parameter: &FunctionParameter| {
+    let is_input_only = |parameter: View<'_, FunctionParameter>| {
         matches!(
             parameter.mode(),
             FunctionParameterMode::FuncParamIn
@@ -396,28 +393,31 @@ fn check_parameter_name(
                 | FunctionParameterMode::FuncParamVariadic
         )
     };
-    let is_output_only = |parameter: &FunctionParameter| {
+    let is_output_only = |parameter: View<'_, FunctionParameter>| {
         matches!(
             parameter.mode(),
             FunctionParameterMode::FuncParamOut | FunctionParameterMode::FuncParamTable
         )
     };
     let used = earlier.iter().any(|earlier| {
-        earlier.name == parameter.name
-            && !(is_input_only(parameter) && is_output_only(earlier))
-            && !(is_input_only(earlier) && is_output_only(parameter))
+        earlier.name() == parameter.name()
+            && !(is_input_only(parameter) && is_output_only(*earlier))
+            && !(is_input_only(*earlier) && is_output_only(parameter))
     });
     if used {
         return Err(ParseError::sqlstate(
             ERRCODE_INVALID_FUNCTION_DEFINITION,
-            format!("parameter name \"{}\" used more than once", parameter.name),
+            format!(
+                "parameter name \"{}\" used more than once",
+                parameter.name().unwrap_or_default()
+            ),
         ));
     }
     Ok(())
 }
 
 fn check_parameter_features(
-    parameter: &FunctionParameter,
+    parameter: View<'_, FunctionParameter>,
     class: &TypeClass,
 ) -> Result<(), ParseError> {
     match parameter.mode() {
@@ -437,7 +437,7 @@ fn check_parameter_features(
         | FunctionParameterMode::FuncParamDefault
         | FunctionParameterMode::Undefined => {}
     }
-    if parameter.defexpr.is_some() {
+    if parameter.defexpr().is_some() {
         return Err(ParseError::not_supported(
             "a function parameter with a DEFAULT",
         ));
@@ -459,8 +459,11 @@ fn check_parameter_features(
     }
 }
 
-fn check_result_features(stmt: &CreateFunctionStmt, class: &TypeClass) -> Result<(), ParseError> {
-    if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
+fn check_result_features(
+    stmt: View<'_, CreateFunctionStmt>,
+    class: &TypeClass,
+) -> Result<(), ParseError> {
+    if stmt.return_type().is_some_and(|t| t.setof()) {
         return Err(ParseError::not_supported("RETURNS SETOF"));
     }
     match class {
@@ -484,12 +487,9 @@ fn check_result_features(stmt: &CreateFunctionStmt, class: &TypeClass) -> Result
 /// function returns NULL for a NULL argument without computing its body,
 /// which an inlined function cannot do, so STRICT is supported only
 /// without parameters.
-fn check_option_features(
-    options: &[pg_query::protobuf::Node],
-    has_parameters: bool,
-) -> Result<(), ParseError> {
+fn check_option_features(options: ListRef<'_>, has_parameters: bool) -> Result<(), ParseError> {
     for def in def_elems(options)? {
-        let clause = match def.defname.as_str() {
+        let clause = match def.defname().unwrap_or_default() {
             "language" | "as" | "volatility" | "leakproof" | "parallel" | "cost" => continue,
             "strict" if bool_value(def) && has_parameters => "STRICT".to_string(),
             "strict" => continue,
@@ -497,8 +497,8 @@ fn check_option_features(
             "security" => continue,
             "rows" => unreachable!("ROWS needs SETOF, which is rejected first"),
             "support" => "SUPPORT".to_string(),
-            "set" => match def.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
-                Some(Node::VariableSetStmt(set))
+            "set" => match def.arg() {
+                Some(NodeRef::VariableSetStmt(set))
                     if set.kind() == VariableSetKind::VarSetCurrent =>
                 {
                     "SET FROM CURRENT".to_string()
@@ -514,10 +514,10 @@ fn check_option_features(
     Ok(())
 }
 
-fn bool_value(def: &DefElem) -> bool {
+fn bool_value(def: View<'_, DefElem>) -> bool {
     matches!(
-        def.arg.as_ref().and_then(|arg| arg.node.as_ref()),
-        Some(Node::Boolean(boolean)) if boolean.boolval
+        def.arg(),
+        Some(NodeRef::Boolean(boolean)) if boolean.boolval()
     )
 }
 
@@ -545,11 +545,11 @@ enum TypeClass {
     },
 }
 
-fn classify_type(type_name: &TypeName) -> Result<TypeClass, ParseError> {
-    if type_name.pct_type {
+fn classify_type(type_name: View<'_, TypeName>) -> Result<TypeClass, ParseError> {
+    if type_name.pct_type() {
         return Ok(TypeClass::ColumnType);
     }
-    let names = extract_key_columns(&type_name.names)?;
+    let names = extract_key_columns(type_name.names())?;
     let (schema, name) = match names.as_slice() {
         [name] => (None, name),
         [schema, name] => (Some(schema), name),
@@ -574,7 +574,7 @@ fn classify_type(type_name: &TypeName) -> Result<TypeClass, ParseError> {
         schema: schema.cloned(),
         name: name.clone(),
     };
-    if type_name.array_bounds.is_empty() {
+    if type_name.array_bounds().is_empty() {
         return Ok(class.unwrap_or(not_built_in));
     }
     // PostgreSQL has arrays of base types and of some pseudo-types, such as
@@ -582,7 +582,7 @@ fn classify_type(type_name: &TypeName) -> Result<TypeClass, ParseError> {
     Ok(match class {
         Some(TypeClass::Base) => TypeClass::Array(type_name_text(type_name)?),
         Some(TypeClass::Pseudo(name)) => {
-            TypeClass::Pseudo(name + &"[]".repeat(type_name.array_bounds.len()))
+            TypeClass::Pseudo(name + &"[]".repeat(type_name.array_bounds().len()))
         }
         _ => not_built_in,
     })
@@ -590,9 +590,9 @@ fn classify_type(type_name: &TypeName) -> Result<TypeClass, ParseError> {
 
 /// The type name as PostgreSQL writes it in an error about a type that does
 /// not exist, such as `public.nosuch[]`.
-fn type_name_text(type_name: &TypeName) -> Result<String, ParseError> {
-    let mut text = extract_key_columns(&type_name.names)?.join(".");
-    for _ in &type_name.array_bounds {
+fn type_name_text(type_name: View<'_, TypeName>) -> Result<String, ParseError> {
+    let mut text = extract_key_columns(type_name.names())?.join(".");
+    for _ in type_name.array_bounds() {
         text.push_str("[]");
     }
     Ok(text)
