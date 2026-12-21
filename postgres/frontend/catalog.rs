@@ -78,18 +78,15 @@ impl Dialect for PostgresDialect {
         // Only user and frontend SQL comes here. Core parses its own SQLite text with
         // `parse_internal`.
         let parse_result = turso_pg_parser::parse(sql).map_err(sql_parse_error)?;
-        let stmts = &parse_result.protobuf.stmts;
-        if stmts.is_empty() {
+        let starts = turso_pg_parser::statement_starts(&parse_result);
+        if starts.is_empty() {
             return Ok((None, sql.len()));
         }
         // The translator consumes the first statement only; report how many
         // input bytes it covers so multi-statement iteration can resume after
-        // it. pg_query records where the next statement starts, which also
+        // it. The parser records where the next statement starts, which also
         // accounts for the semicolon and any trailing whitespace in between.
-        let consumed = match stmts.get(1) {
-            Some(next) => next.stmt_location as usize,
-            None => sql.len(),
-        };
+        let consumed = starts.get(1).copied().unwrap_or(sql.len());
         // The text is a statement, not stored table text.
         let translator = turso_pg_parser::translator::PostgreSQLTranslator::new()
             .with_unique_merged_into_primary_key();
