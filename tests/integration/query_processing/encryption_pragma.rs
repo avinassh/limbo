@@ -6,10 +6,11 @@
 //! after a setup that failed or is not complete.
 
 use crate::common::ExecRows;
+use crate::queued_io::{QueuedIo, QueuedIoOpKind};
 use std::sync::Arc;
 use turso_core::{
     ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey, EncryptionOpts, OpenOptions,
-    PlatformIO, SessionRole, IO,
+    PlatformIO, SessionRole, StepResult, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -830,9 +831,6 @@ fn incomplete_encryption_setup_refuses_a_wal_reload() {
 /// plaintext page 1 could land over the encrypted page 1.
 #[test]
 fn encryption_pragmas_see_a_page_1_write_of_a_dropped_statement() {
-    use crate::queued_io::{QueuedIo, QueuedIoOpKind};
-    use turso_core::StepResult;
-
     for (sql, take_completion) in [
         ("CREATE TABLE t(v TEXT)", false),
         ("CREATE TABLE t(v TEXT)", true),
@@ -880,4 +878,83 @@ fn encryption_pragmas_see_a_page_1_write_of_a_dropped_statement() {
         io.drain_all().unwrap();
         assert!(env.header().starts_with(b"SQLite format 3\0"), "{sql}");
     }
+}
+
+/// Another thread can start a write while `PRAGMA cipher` runs: after the
+/// PRAGMA looked for other statements, and before its value waits. The write
+/// does not see the value, so the PRAGMA must see the write and fail. Else the
+/// write puts plaintext on disk after the PRAGMA returned Ok.
+#[test]
+fn pragma_cipher_is_refused_when_a_write_starts_while_it_runs() {
+    for drop_write in [false, true] {
+        let mut env = Env::new();
+        let io = Arc::new(QueuedIo::new_with_io(env.io.clone()));
+        env.io = io.clone();
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        let mut write = conn.prepare("CREATE TABLE t(v TEXT)").unwrap();
+        let (result, write) = set_cipher_while(&conn, &io, &env.path, CIPHER, move || {
+            // This step queues the write of page 1.
+            assert!(matches!(write.step().unwrap(), StepResult::IO));
+            if drop_write {
+                // The drop does not wait for a write whose completion is gone.
+                drop(write.take_io_completions());
+                return None;
+            }
+            Some(write)
+        });
+        if let Some(mut write) = write {
+            assert_refused(result, "a transaction is open");
+            write.run_ignore_rows().unwrap();
+        } else {
+            assert_refused(result, "the database is not empty");
+            io.drain_all().unwrap();
+        }
+        assert!(env.header().starts_with(b"SQLite format 3\0"));
+        // The refused value does not wait, so the connection takes statements.
+        conn.execute("CREATE TABLE u(v TEXT)").unwrap();
+    }
+}
+
+/// The value of a PRAGMA that fails while it runs does not replace the value
+/// that waits.
+#[test]
+fn pragma_cipher_that_fails_while_it_runs_keeps_the_waiting_value() {
+    let mut env = Env::new();
+    let io = Arc::new(QueuedIo::new_with_io(env.io.clone()));
+    env.io = io.clone();
+    let db = env.open();
+    let conn = connect(&db, None).unwrap();
+    conn.execute(cipher_sql(CIPHER)).unwrap();
+    // The read forms are the only other statements that run while a value waits.
+    let mut read = conn.prepare("PRAGMA hexkey").unwrap();
+    let (result, read) = set_cipher_while(&conn, &io, &env.path, "aes256gcm", move || {
+        assert!(matches!(read.step().unwrap(), StepResult::Row));
+        read
+    });
+    assert_refused(result, "another statement is running");
+    drop(read);
+    conn.execute(key_sql(KEY)).unwrap();
+    assert_eq!(active_cipher(&conn), [(CIPHER.to_string(),)]);
+}
+
+/// Runs `PRAGMA cipher`, and in the middle of it `meanwhile` on another thread:
+/// after the PRAGMA looked for other statements, and before it stores its
+/// value. Between the two, the PRAGMA reads the size of the database file.
+fn set_cipher_while<T: Send + 'static>(
+    conn: &Arc<Connection>,
+    io: &QueuedIo,
+    path: &str,
+    cipher: &str,
+    meanwhile: impl FnOnce() -> T + Send + 'static,
+) -> (turso_core::Result<()>, T) {
+    let mut pragma = conn.prepare(cipher_sql(cipher)).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    io.run_in_next_size_call(path, move || {
+        let value = std::thread::spawn(meanwhile).join().unwrap();
+        sender.send(value).unwrap();
+    });
+    let result = pragma.run_ignore_rows();
+    let value = receiver.try_recv().expect("the hook did not run");
+    (result, value)
 }

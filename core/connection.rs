@@ -5074,12 +5074,27 @@ impl Connection {
                     "connection to a plaintext database had a key"
                 );
                 *pending = None;
+                self.encryption_setup_pending
+                    .store(false, Ordering::Release);
             }
             // The first value, or a value that replaces the waiting one.
-            _ => *pending = Some(setting),
+            _ => {
+                let previous = pending.replace(setting);
+                self.encryption_setup_pending.store(true, Ordering::SeqCst);
+                // A write of another thread can start after the check above and
+                // before this store. It did not see the value, so it can still
+                // put plaintext on disk. Check again: such a write still runs,
+                // or the database is not empty anymore. A statement counts as
+                // running before it looks at the flag, and both are SeqCst, so
+                // this check sees the write, or the write sees the value.
+                if let Err(err) = self.check_new_database_encryption(true) {
+                    self.encryption_setup_pending
+                        .store(previous.is_some(), Ordering::SeqCst);
+                    *pending = previous;
+                    return Err(err);
+                }
+            }
         }
-        self.encryption_setup_pending
-            .store(pending.is_some(), Ordering::Release);
         // Statements prepared before this one must be prepared again, because
         // they were prepared for the plaintext page layout and before the check
         // for an incomplete setup.
@@ -5124,7 +5139,8 @@ impl Connection {
     /// plaintext. Callers do not call it for the encryption PRAGMAs, which
     /// give the value that is missing.
     pub(crate) fn check_encryption_setup_complete(&self) -> Result<()> {
-        if !self.encryption_setup_pending.load(Ordering::Acquire) {
+        // SeqCst: see the second check in `set_encryption_pragma`.
+        if !self.encryption_setup_pending.load(Ordering::SeqCst) {
             return Ok(());
         }
         let missing = match *self.pending_encryption.lock() {

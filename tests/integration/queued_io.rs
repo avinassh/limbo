@@ -78,6 +78,11 @@ struct QueuedIoFault {
     seen: usize,
 }
 
+struct QueuedIoSizeHook {
+    path: String,
+    run: Box<dyn FnOnce() + Send>,
+}
+
 struct QueuedIoState {
     pending: Mutex<VecDeque<QueuedIoOp>>,
     underlying_pending: Mutex<Vec<Completion>>,
@@ -87,6 +92,7 @@ struct QueuedIoState {
     ordinals: Mutex<HashMap<String, u32>>,
     fail_next: Mutex<Option<QueuedIoOpKind>>,
     wal_read_limit: Mutex<Option<usize>>,
+    size_hook: Mutex<Option<QueuedIoSizeHook>>,
 }
 
 impl QueuedIoState {
@@ -100,6 +106,7 @@ impl QueuedIoState {
             ordinals: Mutex::new(HashMap::new()),
             fail_next: Mutex::new(None),
             wal_read_limit: Mutex::new(None),
+            size_hook: Mutex::new(None),
         }
     }
 }
@@ -271,6 +278,19 @@ impl QueuedIo {
     /// injected error when it runs. Only one request fails.
     pub(crate) fn fail_next_request(&self, kind: QueuedIoOpKind) {
         *self.state.fail_next.lock().unwrap() = Some(kind);
+    }
+
+    /// Runs `hook` one time, inside the next `File::size` call for `path`. That
+    /// call returns the size from before the hook.
+    pub(crate) fn run_in_next_size_call(
+        &self,
+        path: impl Into<String>,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *self.state.size_hook.lock().unwrap() = Some(QueuedIoSizeHook {
+            path: path.into(),
+            run: Box::new(hook),
+        });
     }
 
     /// Removes the active queued-I/O fault so cleanup and integrity checks can run normally.
@@ -502,7 +522,17 @@ impl File for QueuedFile {
     }
 
     fn size(&self) -> turso_core::Result<u64> {
-        self.inner.size()
+        let size = self.inner.size();
+        let hook = self
+            .state
+            .size_hook
+            .lock()
+            .unwrap()
+            .take_if(|hook| hook.path == self.path);
+        if let Some(hook) = hook {
+            (hook.run)();
+        }
+        size
     }
 
     fn truncate(&self, len: u64, completion: Completion) -> turso_core::Result<Completion> {
