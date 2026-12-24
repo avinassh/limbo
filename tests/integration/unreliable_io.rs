@@ -97,6 +97,9 @@ pub(crate) struct CrashSnapshot {
     crash_path: String,
     /// The unsynced writes to the crash-target file, in submission order.
     unsynced_writes: Vec<UnsyncedWrite>,
+    /// For each other file with unsynced writes or truncations, its image
+    /// when all of them reached the disk.
+    pending: HashMap<String, Vec<u8>>,
 }
 
 /// An unsynced write to the crash-target file of a [CrashSnapshot].
@@ -165,6 +168,22 @@ impl CrashSnapshot {
         images
     }
 
+    /// The image of [Self::image_keeping] in which also all the unsynced
+    /// writes and truncations of `path`, a file that is not the crash
+    /// target, reached the disk. This is a legal outcome too, because the
+    /// kernel can write back the changes of any file before the power loss.
+    pub(crate) fn image_keeping_pending_of(
+        &self,
+        keep: impl FnMut(usize) -> bool,
+        path: &str,
+    ) -> HashMap<String, Vec<u8>> {
+        let mut images = self.image_keeping(keep);
+        if let Some(image) = self.pending.get(path) {
+            images.insert(path.to_string(), image.clone());
+        }
+        images
+    }
+
     fn keep_every_second_write(&mut self) {
         self.files = self.image_keeping(|index| index % 2 == 0);
         self.writes_persisted = self.unsynced_writes.len().div_ceil(2);
@@ -212,9 +231,17 @@ impl UnreliableIoState {
         let files = self.files.lock().unwrap();
         let mut durable = HashMap::new();
         let mut unsynced_writes = Vec::new();
+        let mut pending = HashMap::new();
         for (path, shadow) in files.iter() {
             let shadow = shadow.lock().unwrap();
             durable.insert(path.clone(), shadow.durable.clone());
+            if path != crash_path && !shadow.unsynced.is_empty() {
+                let mut image = shadow.durable.clone();
+                for op in &shadow.unsynced {
+                    op.apply(&mut image);
+                }
+                pending.insert(path.clone(), image);
+            }
             if path == crash_path {
                 for op in &shadow.unsynced {
                     if let UnsyncedOp::Write { pos, data } = op {
@@ -233,6 +260,7 @@ impl UnreliableIoState {
             durable,
             crash_path: crash_path.to_string(),
             unsynced_writes,
+            pending,
         };
         snapshot.keep_every_second_write();
         snapshot
@@ -290,7 +318,8 @@ impl UnreliableIo {
 
     /// Simulates a power loss at this exact moment (every unsynced write in every
     /// file is lost) and recovers the surviving image with a fresh database.
-    /// The image has the database file, its WAL and its MVCC logical log.
+    /// The image has the database file, its WAL, its second wal2 log and its
+    /// MVCC logical log.
     /// Returns the tempdir alongside the connection to keep the files alive.
     pub(crate) fn crash_now_and_recover(
         &self,
@@ -317,7 +346,7 @@ impl UnreliableIo {
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
         )?;
-        for suffix in ["-wal", "-log"] {
+        for suffix in ["-wal", "-wal2", "-log"] {
             if let Some(bytes) = files.get(&format!("{db_path_sim}{suffix}")) {
                 std::fs::write(dir.path().join(format!("recovered.db{suffix}")), bytes)?;
             }

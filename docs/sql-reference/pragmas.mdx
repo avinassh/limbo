@@ -326,6 +326,28 @@ PRAGMA journal_mode = mvcc;
 When MVCC mode is active, you can use `BEGIN CONCURRENT` for optimistic concurrent write transactions. See [Transactions](/docs/sql-reference/statements/transactions#begin-concurrent) for details.
 </Info>
 
+#### wal2
+
+<Warning>
+wal2 is an [experimental feature](/docs/sql-reference/experimental-features). Enable the `wal2` feature before you set the mode. A database that is in wal2 mode opens without the feature.
+</Warning>
+
+```sql
+PRAGMA journal_mode = wal2;
+```
+
+wal2 is the journal mode of the `wal2` branch of SQLite, with the same file format. SQLite builds from that branch and Turso can open the same database. In wal2 mode the log is two files, `<database>-wal` and `<database>-wal2`. Writers append to one file. When that file holds 1000 frames or more, and the other file is empty or checkpointed, and no reader reads the other file, the next write transaction starts to append to the other file. A checkpoint copies the file that writers do not append to, so it does not wait for the writers to stop. Thus the log does not grow without limit when write transactions never stop.
+
+The mode changes only when:
+
+- the connection is not in a transaction,
+- the connection is the only open connection to the database,
+- multiprocess WAL is off.
+
+To leave wal2 mode, set `PRAGMA journal_mode = wal`. A change between wal2 and MVCC is not possible: change to WAL first. For an in-memory database, the mode stays the same.
+
+wal2 mode does not support the sync engine or multiprocess WAL.
+
 ### auto_vacuum
 
 Returns or sets the auto-vacuum mode. The bare form returns the current mode as an integer.
@@ -695,6 +717,8 @@ A checkpoint writes pages from the WAL file back to the database file.
 
 Inside a transaction, the checkpoint fails with `database table is locked` once the transaction has read or written the database. Right after `BEGIN`, before any read, it runs normally.
 
+In wal2 mode, `PASSIVE` and `FULL` copy the log file that writers do not append to. They copy nothing while a reader reads only a part of that file, and they do not wait for readers or writers. `RESTART` and `TRUNCATE` copy both files and truncate them; they return busy = 1 when another connection reads or writes.
+
 In MVCC mode, `FULL`, `RESTART` and `TRUNCATE` all run as a `TRUNCATE` checkpoint. If another checkpoint is in progress, the checkpoint fails with a busy error (`SQLITE_BUSY`) in every mode, `PASSIVE` included, and does not change the logical log.
 
 On a database opened by the sync SDK in WAL mode, `PRAGMA wal_checkpoint` copies only the frames the sync engine knows are synced with the remote. Frames after them (local changes not pushed yet, and the sync engine's own bookkeeping) stay in the WAL, because the next pull reads the pages as they were before those frames. So `PASSIVE` can report fewer checkpointed frames than log frames, and `FULL`, `RESTART` and `TRUNCATE` return busy = 1, as when a reader blocks them. Call `checkpoint()` on the sync database to empty the WAL. In MVCC mode the checkpoint is not limited.
@@ -709,7 +733,7 @@ PRAGMA wal_autocheckpoint = 1000;
 PRAGMA wal_autocheckpoint = 0;    -- turn automatic checkpoints off
 ```
 
-The setting applies only to the connection that sets it. Closing the last connection to the database still checkpoints the WAL. In MVCC mode the setting has no effect; use `mvcc_checkpoint_threshold` instead.
+The setting applies only to the connection that sets it. Closing the last connection to the database still checkpoints the WAL. In wal2 mode, a commit runs a checkpoint when both log files together hold at least this number of frames and the file that writers do not append to is not checkpointed. In MVCC mode the setting has no effect; use `mvcc_checkpoint_threshold` instead.
 
 ## MVCC Tuning
 

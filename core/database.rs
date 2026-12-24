@@ -74,6 +74,9 @@ pub struct DatabaseOpts {
     pub enable_attach: bool,
     pub enable_multiprocess_wal: bool,
     pub enable_without_rowid: bool,
+    /// Allow `PRAGMA journal_mode=wal2`. A database that is in wal2 mode
+    /// already opens without this option.
+    pub enable_wal2: bool,
     /// Open the database in MVCC mode. A database that is not in MVCC mode
     /// yet has its journal mode switched during open; read-only opens cannot
     /// write the conversion and keep the current mode.
@@ -146,6 +149,11 @@ impl DatabaseOpts {
 
     pub fn with_without_rowid(mut self, enable: bool) -> Self {
         self.enable_without_rowid = enable;
+        self
+    }
+
+    pub fn with_wal2(mut self, enable: bool) -> Self {
+        self.enable_wal2 = enable;
         self
     }
 
@@ -559,6 +567,9 @@ enum HeaderValidationState {
     OpenWal {
         pager: Arc<Pager>,
         open_mv_store: bool,
+        /// The header says wal2 mode, so the open recovers the wal2 files
+        /// instead of the WAL.
+        open_wal2: bool,
         driver: Option<storage::wal::OpenSharedWal>,
         /// Set once the WAL of an empty database file has been thrown away
         /// (see the orphan-WAL handling in [`Database::header_validation`]).
@@ -864,6 +875,9 @@ pub struct Database<
     /// (commit, sync, checkpoint thresholds, etc.) instead of the built-in storage.
     pub(crate) durable_storage: Option<Arc<dyn crate::mvcc::persistent_storage::DurableStorage>>,
     pub(crate) shared_wal: Arc<RwLock<WalFileShared>>,
+    /// The state of the wal2 journal mode. It is active while the database
+    /// is in wal2 mode, and `shared_wal` is not used then.
+    wal2: Arc<storage::wal2::Wal2Shared>,
     #[cfg(host_shared_wal)]
     shared_wal_coordination: OnceLock<Arc<MappedSharedWalCoordination>>,
     pub(crate) open_flags: OpenFlags,
@@ -1035,6 +1049,7 @@ impl Database {
             }))),
             _shared_page_cache: shared_page_cache,
             shared_wal,
+            wal2: storage::wal2::Wal2Shared::new(),
             #[cfg(host_shared_wal)]
             shared_wal_coordination: OnceLock::new(),
             db_file,
@@ -1774,7 +1789,8 @@ impl Database {
                     #[cfg(debug_assertions)]
                     {
                         let wal_enabled =
-                            db.shared_wal.read().metadata.enabled.load(Ordering::SeqCst);
+                            db.shared_wal.read().metadata.enabled.load(Ordering::SeqCst)
+                                || db.wal2.is_active();
                         let mv_store_enabled = db.get_mv_store().is_some();
                         assert!(
                             db.is_readonly() || wal_enabled || mv_store_enabled,
@@ -2302,6 +2318,15 @@ impl Database {
                     // Determine if we should open in MVCC mode based on the database header version
                     // MVCC is controlled only by the database header (set via PRAGMA journal_mode)
                     let open_mv_store = matches!(read_version, Version::Mvcc);
+                    let open_wal2 = matches!(read_version, Version::Wal2);
+                    // wal2 keeps its read locks in the memory of this process.
+                    if open_wal2 && self.opts.enable_multiprocess_wal {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "cannot open wal2 database '{}' with experimental multiprocess WAL: wal2 does not support multiprocess access",
+                            self.path
+                        ))
+                        .into());
+                    }
                     if open_mv_store && page_codec.is_some() {
                         return Err(LimboError::InvalidArgument(
                             "external page codecs are not supported with MVCC databases"
@@ -2339,8 +2364,7 @@ impl Database {
                                 true
                             }
                         }
-                        Version::Wal => false,
-                        Version::Mvcc => false,
+                        Version::Wal | Version::Wal2 | Version::Mvcc => false,
                     };
 
                     // In WAL mode, a logical log is always unexpected.
@@ -2374,6 +2398,7 @@ impl Database {
                         HeaderValidationState::OpenWal {
                             pager,
                             open_mv_store,
+                            open_wal2,
                             driver: None,
                             discarded_orphan_wal: false,
                         }
@@ -2403,9 +2428,32 @@ impl Database {
                     *st = HeaderValidationState::OpenWal {
                         pager,
                         open_mv_store,
+                        // Only a legacy header is written here, and it becomes WAL.
+                        open_wal2: false,
                         driver: None,
                         discarded_orphan_wal: false,
                     };
+                }
+                HeaderValidationState::OpenWal {
+                    open_wal2: true, ..
+                } => {
+                    // wal2 recovers its two log files. The WAL is not used,
+                    // so `shared_wal` stays a no-op state.
+                    self.wal2
+                        .activate(&self.io, &self.wal_path, self.open_flags)?;
+                    let HeaderValidationState::OpenWal { mut pager, .. } = std::mem::take(st)
+                    else {
+                        unreachable!("state is OpenWal");
+                    };
+                    let wal = self.build_wal(((0, 0), 0), pager.buffer_pool.clone())?;
+                    Arc::get_mut(&mut pager)
+                        .expect("the open holds the only reference to its pager")
+                        .set_wal(wal);
+                    // Pages read before the log was attached can be older than
+                    // their frames in the log.
+                    pager.clear_page_cache(true);
+                    pager.set_schema_cookie(None);
+                    return Ok(IOResult::Done(pager));
                 }
                 HeaderValidationState::OpenWal {
                     open_mv_store,
@@ -2539,6 +2587,29 @@ impl Database {
                 }
             }
         }
+    }
+
+    /// Puts the database in wal2 mode. `PRAGMA journal_mode=wal2` calls this
+    /// after it emptied the WAL and wrote the wal2 version to the header.
+    pub(crate) fn activate_wal2(&self) -> Result<()> {
+        self.wal2
+            .activate(&self.io, &self.wal_path, self.open_flags)
+    }
+
+    /// Takes the database out of wal2 mode. `PRAGMA journal_mode=wal` calls
+    /// this after it emptied both wal2 files and wrote the WAL version to the
+    /// header. wal2 wrote the `-wal` file, so the WAL state is read from that
+    /// file again. The WAL state keeps its locks, because the WAL of each
+    /// connection refers to them.
+    pub(crate) fn deactivate_wal2(&self) -> Result<()> {
+        self.wal2.deactivate();
+        let reopened =
+            WalFileShared::open_shared_if_exists(&self.io, &self.wal_path, self.open_flags)?;
+        let restored = std::mem::replace(&mut *reopened.write(), WalFileShared::new_noop_state());
+        self.shared_wal
+            .write()
+            .replace_after_external_restore(restored);
+        Ok(())
     }
 
     pub(crate) fn get_database_canonical_path(&self) -> String {
@@ -3536,7 +3607,28 @@ impl Database {
         }
     }
 
+    /// Builds the WAL of a pager. It forwards to the WAL or to wal2, by the
+    /// journal mode of the database, and `PRAGMA journal_mode` can change the
+    /// mode later.
     pub(crate) fn build_wal(
+        &self,
+        last_checksum_and_max_frame: ((u32, u32), u64),
+        buffer_pool: Arc<BufferPool>,
+    ) -> Result<Arc<dyn Wal>> {
+        let wal = self.build_wal_file(last_checksum_and_max_frame, buffer_pool.clone())?;
+        let wal2 = Arc::new(storage::wal2::Wal2File::new(
+            self.io.clone(),
+            self.wal2.clone(),
+            buffer_pool,
+        ));
+        Ok(Arc::new(storage::wal2::SwitchableWal::new(
+            wal,
+            wal2,
+            self.wal2.is_active(),
+        )))
+    }
+
+    fn build_wal_file(
         &self,
         last_checksum_and_max_frame: ((u32, u32), u64),
         buffer_pool: Arc<BufferPool>,
@@ -3562,7 +3654,8 @@ impl Database {
 
     fn init_pager(&self, header: AuthenticatedHeader) -> Result<Pager> {
         let shared_wal = self.shared_wal.read();
-        let wal_enabled = shared_wal.metadata.enabled.load(Ordering::SeqCst);
+        let wal_enabled =
+            shared_wal.metadata.enabled.load(Ordering::SeqCst) || self.wal2.is_active();
         let last_checksum_and_max_frame = shared_wal.last_checksum_and_max_frame();
         drop(shared_wal);
         let pager_wal = if wal_enabled {
@@ -4031,6 +4124,10 @@ impl Database {
 
     pub(crate) fn experimental_multiprocess_wal_enabled(&self) -> bool {
         self.opts.enable_multiprocess_wal
+    }
+
+    pub(crate) fn experimental_wal2_enabled(&self) -> bool {
+        self.opts.enable_wal2
     }
 
     pub(crate) fn experimental_without_rowid_enabled(&self) -> bool {

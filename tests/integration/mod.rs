@@ -60,6 +60,7 @@ mod trigger_assign;
 mod unreliable_io;
 mod views;
 mod wal;
+mod wal2;
 
 #[cfg(test)]
 mod tests {

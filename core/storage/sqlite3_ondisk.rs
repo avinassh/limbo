@@ -198,6 +198,8 @@ impl Default for CacheSize {
 pub enum Version {
     Legacy = 1,
     Wal = 2,
+    /// The wal2 journal mode, as in the `wal2` branch of SQLite.
+    Wal2 = 3,
     Mvcc = 255,
 }
 
@@ -225,6 +227,7 @@ impl TryFrom<u8> for Version {
         match value {
             1 => Ok(Version::Legacy),
             2 => Ok(Version::Wal),
+            3 => Ok(Version::Wal2),
             255 => Ok(Version::Mvcc),
             v => Err(v),
         }

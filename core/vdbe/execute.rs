@@ -19041,6 +19041,10 @@ pub enum OpJournalModeSubState {
     UpdateHeader,
     /// Write page 1 to disk
     WritePage,
+    /// Fsync page 1 when the change enters or leaves wal2 mode. The two modes
+    /// read different log files, so the header must say the new mode before
+    /// the new mode writes a frame. Otherwise a crash can lose commits.
+    SyncHeader,
     /// Finalize - clear cache and setup new mode
     Finalize,
     /// Bootstrap the MV store after switching to MVCC mode
@@ -19221,13 +19225,17 @@ fn op_journal_mode_inner(
                 // table existed. After the user's COMMIT or ROLLBACK, the
                 // database could not be opened again.
                 if !connection.get_auto_commit() {
-                    let direction = if matches!(new_mode, journal_mode::JournalMode::Mvcc) {
-                        "into"
+                    let (direction, mode) = if matches!(
+                        new_mode,
+                        journal_mode::JournalMode::Mvcc | journal_mode::JournalMode::Wal2
+                    ) {
+                        ("into", new_mode)
                     } else {
-                        "out of"
+                        ("out of", prev_mode)
                     };
+                    let mode: &'static str = mode.into();
                     return Err(LimboError::TxError(format!(
-                        "cannot change {direction} mvcc mode from within a transaction"
+                        "cannot change {direction} {mode} mode from within a transaction"
                     ))
                     .into());
                 }
@@ -19267,6 +19275,51 @@ fn op_journal_mode_inner(
                         "journal_mode=mvcc is not supported with experimental multiprocess WAL: MVCC does not support multiprocess access"
                             .to_string(),
                     ).into());
+                }
+                let wal2_change = matches!(new_mode, journal_mode::JournalMode::Wal2)
+                    || matches!(prev_mode, journal_mode::JournalMode::Wal2);
+                if matches!(new_mode, journal_mode::JournalMode::Wal2)
+                    && !connection.db.experimental_wal2_enabled()
+                {
+                    return Err(LimboError::InvalidArgument(
+                        "wal2 journal mode is an experimental feature. Enable it with the wal2 experimental feature"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                if wal2_change {
+                    if connection.db.is_in_memory_db() {
+                        // An in-memory database has no log files.
+                        let ret: &'static str = prev_mode.into();
+                        state.registers.set_text(*dest, Text::new(ret))?;
+                        state.pc += 1;
+                        return Ok(InsnFunctionStepResult::Step);
+                    }
+                    if matches!(new_mode, journal_mode::JournalMode::Mvcc)
+                        || matches!(prev_mode, journal_mode::JournalMode::Mvcc)
+                    {
+                        return Err(LimboError::InvalidArgument(
+                            "cannot change between wal2 and mvcc journal modes: change to wal first"
+                                .to_string(),
+                        )
+                        .into());
+                    }
+                    if connection.db.experimental_multiprocess_wal_enabled() {
+                        return Err(LimboError::InvalidArgument(
+                            "journal_mode=wal2 is not supported with experimental multiprocess WAL"
+                                .to_string(),
+                        )
+                        .into());
+                    }
+                    // The WAL of each connection changes with the mode, and only
+                    // the WAL of this connection can change here.
+                    if connection.db.n_connections.load(Ordering::SeqCst) > 1 {
+                        return Err(LimboError::InvalidArgument(
+                            "cannot change into or out of wal2 mode while other connections are open"
+                                .to_string(),
+                        )
+                        .into());
+                    }
                 }
                 if matches!(new_mode, journal_mode::JournalMode::Mvcc)
                     && pager.has_external_page_codec()
@@ -19381,8 +19434,21 @@ fn op_journal_mode_inner(
                     .as_ref()
                     .expect("page_ref should be set");
                 let completion = begin_write_btree_page(pager, page, None)?;
-                state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Finalize;
+                state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::SyncHeader;
                 return Ok(state.suspend_on_io(IOCompletions(completion)));
+            }
+
+            OpJournalModeSubState::SyncHeader => {
+                state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Finalize;
+                let op = state.active_op_state.journal_mode();
+                let wal2_change =
+                    [op.prev_mode, op.new_mode].contains(&Some(journal_mode::JournalMode::Wal2));
+                if wal2_change && connection.get_sync_mode() != crate::SyncMode::Off {
+                    let completion = pager
+                        .db_file
+                        .sync(Completion::new_sync(|_| {}), pager.get_sync_type())?;
+                    return Ok(state.suspend_on_io(IOCompletions(completion)));
+                }
             }
 
             OpJournalModeSubState::Finalize => {
@@ -19420,6 +19486,27 @@ fn op_journal_mode_inner(
                     state.active_op_state.journal_mode().sub_state =
                         OpJournalModeSubState::BootstrapMvStore;
                     continue;
+                }
+
+                let prev_mode = state
+                    .active_op_state
+                    .journal_mode()
+                    .prev_mode
+                    .expect("prev_mode should be set");
+                if matches!(new_mode, journal_mode::JournalMode::Wal2) {
+                    connection.db.activate_wal2()?;
+                    pager
+                        .wal
+                        .as_ref()
+                        .expect("a database in wal2 mode has a WAL")
+                        .select_journal_wal(true)?;
+                } else if matches!(prev_mode, journal_mode::JournalMode::Wal2) {
+                    connection.db.deactivate_wal2()?;
+                    pager
+                        .wal
+                        .as_ref()
+                        .expect("a database in WAL mode has a WAL")
+                        .select_journal_wal(false)?;
                 }
 
                 if matches!(new_mode, journal_mode::JournalMode::Wal) {

@@ -23,6 +23,7 @@ pub enum JournalMode {
     Persist,
     Memory,
     Wal,
+    Wal2,
     #[strum(to_string = "mvcc", serialize = "experimental_mvcc")]
     Mvcc,
     Off,
@@ -32,7 +33,10 @@ impl JournalMode {
     /// Modes that are supported
     #[inline]
     pub(crate) fn supported(&self) -> bool {
-        matches!(self, JournalMode::Wal | JournalMode::Mvcc)
+        matches!(
+            self,
+            JournalMode::Wal | JournalMode::Wal2 | JournalMode::Mvcc
+        )
     }
 
     /// As the header file version
@@ -40,6 +44,7 @@ impl JournalMode {
     pub(crate) fn as_version(&self) -> Option<Version> {
         match self {
             JournalMode::Wal => Some(Version::Wal),
+            JournalMode::Wal2 => Some(Version::Wal2),
             JournalMode::Mvcc => Some(Version::Mvcc),
             _ => None,
         }
@@ -51,6 +56,7 @@ impl From<Version> for JournalMode {
         match value {
             Version::Legacy => Self::Delete,
             Version::Wal => Self::Wal,
+            Version::Wal2 => Self::Wal2,
             Version::Mvcc => Self::Mvcc,
         }
     }

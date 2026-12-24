@@ -38,6 +38,7 @@ mod state_machines;
 pub(crate) mod subjournal;
 #[allow(clippy::arc_with_non_send_sync)]
 pub(crate) mod wal;
+pub(crate) mod wal2;
 
 #[macro_export]
 macro_rules! return_corrupt {

@@ -467,11 +467,11 @@ pub struct PreparedFrames {
     /// Per-frame metadata: (page_ref, frame_id, cumulative_checksum)
     pub metadata: Vec<(PageRef, u64, (u32, u32))>,
     /// Checksum after all frames in this batch
-    final_checksum: (u32, u32),
+    pub(super) final_checksum: (u32, u32),
     /// Max frame ID after this batch
     pub final_max_frame: u64,
     /// Epoch at preparation time
-    epoch: u32,
+    pub(super) epoch: u32,
 }
 
 /// Metadata published by the coordination backend once a WAL commit becomes visible.
@@ -638,6 +638,15 @@ trait WalCoordination: Debug + Send + Sync {
 /// Write-ahead log (WAL).
 #[aristo::intent("The WAL subsystem maintains LSN monotonicity, frame commitment ordering, recovery idempotency, checkpoint safety, and group commit atomicity.", id = "wal_protocol_correctness", verify = "neural")]
 pub trait Wal: Debug + Send + Sync {
+    /// Choose the WAL of the journal mode: the WAL, or wal2 when `wal2` is
+    /// true. Only the WAL that the pager holds, which forwards to the WAL of
+    /// the mode, supports this.
+    fn select_journal_wal(&self, _wal2: bool) -> Result<()> {
+        Err(LimboError::InternalError(
+            "this WAL cannot change its journal mode".into(),
+        ))
+    }
+
     /// Begin a read transaction.
     /// Returns whether the database state has changed since the last read transaction.
     fn begin_read_tx(&self) -> Result<bool>;
@@ -3464,7 +3473,7 @@ fn pack_checksum(checksum: (u32, u32)) -> u64 {
 }
 
 impl WalFile {
-    fn prepare_transformed_frame(
+    pub(super) fn prepare_transformed_frame(
         buffer_pool: &Arc<BufferPool>,
         wal_header: &WalHeader,
         previous_checksums: (u32, u32),
@@ -6788,7 +6797,6 @@ impl WalFileShared {
     /// replacing the lock objects would make normal `end_read_tx` unlock a
     /// fresh empty lock. Keep lock identity stable and refresh only state
     /// derived from storage.
-    #[cfg(feature = "conn_raw_api")]
     pub(crate) fn replace_after_external_restore(&mut self, restored: WalFileShared) {
         self.metadata = restored.metadata;
         self.runtime.frame_cache = restored.runtime.frame_cache;
