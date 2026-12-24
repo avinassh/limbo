@@ -7119,6 +7119,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "turso_core",
+ "turso_macros",
  "turso_sdk_kit",
  "turso_sync_sdk_kit",
 ]

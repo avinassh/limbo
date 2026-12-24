@@ -181,6 +181,7 @@ pub struct Builder {
     enable_autovacuum: bool,
     enable_multiprocess_wal: bool,
     enable_without_rowid: bool,
+    enable_wal2: bool,
     enable_mvcc_passive_checkpoint: bool,
     vfs: IoBackend,
     encryption_opts: Option<turso_sdk_kit::rsapi::EncryptionOpts>,
@@ -202,6 +203,7 @@ impl Builder {
             enable_autovacuum: false,
             enable_multiprocess_wal: false,
             enable_without_rowid: false,
+            enable_wal2: false,
             enable_mvcc_passive_checkpoint: false,
             vfs: IoBackend::Default,
             encryption_opts: None,
@@ -274,6 +276,13 @@ impl Builder {
         self
     }
 
+    /// Allow `PRAGMA journal_mode=wal2`.
+    #[turso_macros::keep_visibility("public API of the Rust SDK")]
+    pub fn experimental_wal2(mut self, enabled: bool) -> Self {
+        self.enable_wal2 = enabled;
+        self
+    }
+
     pub fn experimental_mvcc_passive_checkpoint(mut self, enabled: bool) -> Self {
         self.enable_mvcc_passive_checkpoint = enabled;
         self
@@ -324,6 +333,9 @@ impl Builder {
         }
         if self.enable_without_rowid {
             features.push("without_rowid");
+        }
+        if self.enable_wal2 {
+            features.push("wal2");
         }
         if self.enable_mvcc_passive_checkpoint {
             features.push("mvcc_passive_checkpoint");
@@ -665,6 +677,33 @@ pub struct Transaction {}
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    #[tokio::test]
+    async fn test_experimental_wal2_allows_wal2_journal_mode() -> Result<()> {
+        let temp_file = NamedTempFile::new().unwrap();
+        let db_path = temp_file.path().to_str().unwrap();
+
+        let db = Builder::new_local(db_path).build().await?;
+        let conn = db.connect()?;
+        let refused = async {
+            let mut rows = conn.query("PRAGMA journal_mode=wal2", ()).await?;
+            rows.next().await
+        }
+        .await;
+        assert!(refused.is_err(), "wal2 needs the experimental feature");
+        drop(conn);
+        drop(db);
+
+        let db = Builder::new_local(db_path)
+            .experimental_wal2(true)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        let mut rows = conn.query("PRAGMA journal_mode=wal2", ()).await?;
+        let row = rows.next().await?.expect("journal_mode returns a row");
+        assert_eq!(row.get_value(0)?, Value::Text("wal2".to_string()));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_database_persistence() -> Result<()> {

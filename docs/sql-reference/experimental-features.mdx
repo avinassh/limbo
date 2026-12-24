@@ -20,6 +20,7 @@ Some Turso features are still experimental and must be explicitly enabled before
 | Vacuum | `vacuum` | In-place [VACUUM](/docs/sql-reference/statements/vacuum) compaction |
 | Attach | `attach` | [ATTACH DATABASE](/docs/sql-reference/statements/attach-database) and [DETACH DATABASE](/docs/sql-reference/statements/detach-database) |
 | Without Rowid | `without_rowid` | `WITHOUT ROWID` tables |
+| wal2 | `wal2` | [`PRAGMA journal_mode = wal2`](/docs/sql-reference/pragmas#wal2), a log in two files that checkpoints do not have to wait for |
 | Multi-Process WAL | `multiprocess_wal` | [Multi-Process Access](/docs/sql-reference/multiprocess-access) — share a database file between OS processes via a shared WAL coordinator |
 | MVCC Passive Checkpoint | `mvcc_passive_checkpoint` | Passive checkpointing under MVCC (`journal_mode=mvcc`) |
 
@@ -67,6 +68,7 @@ let db = Builder::new_local("database.db")
     .experimental_autovacuum(true)
     .experimental_attach(true)
     .experimental_multiprocess_wal(true)
+    .experimental_wal2(true)
     .build()?;
 ```
 

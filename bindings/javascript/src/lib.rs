@@ -364,6 +364,7 @@ pub fn apply_experimental_features(
             "attach" => opts.with_attach(true),
             "multiprocess_wal" => opts.with_multiprocess_wal(true),
             "without_rowid" => opts.with_without_rowid(true),
+            "wal2" => opts.with_wal2(true),
             _ => opts,
         };
     }
@@ -1209,6 +1210,7 @@ mod tests {
             "attach",
             "multiprocess_wal",
             "without_rowid",
+            "wal2",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -1223,6 +1225,7 @@ mod tests {
         assert!(opts.enable_attach);
         assert!(opts.enable_multiprocess_wal);
         assert!(opts.enable_without_rowid);
+        assert!(opts.enable_wal2);
 
         // `strict`, `generated_columns` and unknown names are no-ops.
         assert_eq!(

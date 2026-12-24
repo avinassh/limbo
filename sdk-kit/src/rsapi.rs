@@ -402,6 +402,7 @@ impl TursoDatabaseConfig {
                 "attach" => opts.with_attach(true),
                 "multiprocess_wal" => opts.with_multiprocess_wal(true),
                 "without_rowid" => opts.with_without_rowid(true),
+                "wal2" => opts.with_wal2(true),
                 "mvcc_passive_checkpoint" => opts.with_experimental_mvcc_passive_checkpoint(true),
                 // "strict" and "generated_columns" are always enabled, kept for backwards compatibility
                 _ => opts,
@@ -2121,7 +2122,7 @@ mod tests {
 
         // Each token toggles its corresponding flag.
         let opts = config_with_features(Some(
-            "views,index_method,custom_types,autovacuum,vacuum,encryption,attach,multiprocess_wal,without_rowid",
+            "views,index_method,custom_types,autovacuum,vacuum,encryption,attach,multiprocess_wal,without_rowid,wal2",
         ))
         .database_opts();
         assert!(opts.enable_views);
@@ -2133,6 +2134,7 @@ mod tests {
         assert!(opts.enable_attach);
         assert!(opts.enable_multiprocess_wal);
         assert!(opts.enable_without_rowid);
+        assert!(opts.enable_wal2);
 
         // Whitespace is trimmed; `strict`, `generated_columns` and unknown names are ignored.
         let opts = config_with_features(Some(" views , strict , unknown_one ")).database_opts();

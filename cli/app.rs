@@ -124,6 +124,11 @@ pub struct Opts {
     experimental_without_rowid: bool,
     #[clap(
         long,
+        help = "Enable experimental wal2 journal mode (PRAGMA journal_mode=wal2)"
+    )]
+    experimental_wal2: bool,
+    #[clap(
+        long,
         help = "Enable experimental multiprocess WAL coordination (on Windows, use --vfs experimental_win_iocp)"
     )]
     experimental_multiprocess_wal: bool,
@@ -300,6 +305,7 @@ impl Limbo {
             .with_vacuum(opts.experimental_vacuum)
             .with_attach(opts.experimental_attach)
             .with_without_rowid(opts.experimental_without_rowid)
+            .with_wal2(opts.experimental_wal2)
             .with_multiprocess_wal(opts.experimental_multiprocess_wal)
             .with_experimental_mvcc_passive_checkpoint(opts.experimental_mvcc_passive_checkpoint)
             .with_unsafe_testing(opts.unsafe_testing);
