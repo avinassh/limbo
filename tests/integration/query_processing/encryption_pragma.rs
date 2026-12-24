@@ -188,6 +188,28 @@ fn pragma_cipher_and_hexkey_encrypt_a_new_database() {
     }
 }
 
+/// The documents warn that the PRAGMAs change only the open database, and that
+/// the first write encrypts the file. If the database closes before that write,
+/// nothing on disk says that it was encrypted, so the next open needs no key.
+#[test]
+fn encryption_is_lost_when_the_database_closes_before_the_first_write() {
+    let env = Env::new();
+    {
+        let db = env.open();
+        let conn = connect(&db, None).unwrap();
+        encrypt(&conn);
+        conn.close().unwrap();
+        assert!(connect(&db, None).is_err());
+    }
+    assert_eq!(env.size(), 0);
+
+    let db = env.open();
+    let conn = connect(&db, None).unwrap();
+    assert_eq!(hexkey_state(&conn), KEY_NOT_SET);
+    fill(&conn);
+    assert!(env.header().starts_with(b"SQLite format 3\0"));
+}
+
 #[test]
 fn page_size_set_before_the_encryption_pragmas_is_kept() {
     let env = Env::new();

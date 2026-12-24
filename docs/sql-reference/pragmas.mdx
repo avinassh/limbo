@@ -869,7 +869,9 @@ CREATE TABLE secrets (id INTEGER PRIMARY KEY, data TEXT);
 INSERT INTO secrets VALUES (1, 'sensitive data');
 ```
 
-The database becomes encrypted when the second value is set. The assignments work only when all of these conditions are true:
+The database becomes encrypted when the second value is set, but the PRAGMAs do not write to the database file. The file becomes encrypted with the first write after them. If the database closes before that write, the file stays empty and the encryption is lost without an error. The next open then needs no key, and it writes plaintext. So create a table before you close the database.
+
+The assignments work only when all of these conditions are true:
 
 - The database is new and empty. It has no pages yet. A statement that writes gives the database its first page, also `BEGIN IMMEDIATE`, `PRAGMA user_version = ...` and `CREATE TEMP TABLE`, so run the encryption PRAGMAs first.
 - The PRAGMA applies to the main database. An attached database takes its cipher and key from its `ATTACH` URI, so `PRAGMA aux.hexkey = ...` and `PRAGMA temp.hexkey = ...` return an error.
@@ -883,7 +885,7 @@ After the first of the two values is set, the connection refuses all other state
 
 Run `PRAGMA page_size` before the encryption PRAGMAs. After the database is encrypted, its page size and reserved bytes cannot change.
 
-After the PRAGMAs, the encryption applies to the whole database. Every other connection and every open must give the same cipher and key; an open or connection without a key is refused. The language bindings give each new connection the key of their open options, so after the PRAGMAs a binding's database object cannot make another connection: to get more connections, open the database again with the cipher and key. With a connection pool, for example Go's `database/sql`, give the cipher and key in the open options instead of the PRAGMAs. To open an existing encrypted database, give the cipher and key when you open it, for example:
+After the PRAGMAs and the first write, the encryption applies to the whole database. Every other connection and every open must give the same cipher and key; an open or connection without a key is refused. The language bindings give each new connection the key of their open options, so after the PRAGMAs a binding's database object cannot make another connection: to get more connections, open the database again with the cipher and key. With a connection pool, for example Go's `database/sql`, give the cipher and key in the open options instead of the PRAGMAs. To open an existing encrypted database, give the cipher and key when you open it, for example:
 
 ```shell
 tursodb --experimental-encryption "file:database.db?cipher=aegis256&hexkey=YOUR_HEX_KEY"

@@ -68,6 +68,8 @@ CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
 INSERT INTO users VALUES (1, 'Alice');
 ```
 
+The PRAGMAs do not write to the database file. The file becomes encrypted with the first write after them, such as the `CREATE TABLE` above. If you quit the shell before that write, the file stays empty and the encryption is lost without an error. The next open then needs no key, and it writes plaintext.
+
 The PRAGMAs can encrypt only a new, empty database that no other connection uses, and only outside a transaction. They return an error and change nothing on a database that already has pages, on an attached database (`PRAGMA aux.hexkey`), and with MVCC (run `PRAGMA journal_mode = 'mvcc'` after them). After the first of the two PRAGMAs, the shell refuses other statements until you set the second one, so the shell cannot write a plaintext database while the key is missing. If you quit the shell or use `.open` before you set the second one, the first value is lost without an error, and the database is not encrypted. Run `PRAGMA page_size` before the two PRAGMAs if you want a page size other than 4096.
 
 ### Method 2: Using URI Parameters

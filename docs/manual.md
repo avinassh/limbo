@@ -649,7 +649,11 @@ $ cargo run -- --experimental-encryption database.db
 
 PRAGMA cipher = 'aegis256'; -- or 'aes256gcm'
 PRAGMA hexkey = '2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d';
+
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
 ```
+
+The PRAGMAs do not write to the database file. The file becomes encrypted with the first write after them, such as the `CREATE TABLE` above. If the database closes before that write, the file stays empty and the encryption is lost without an error. The next open then needs no key, and it writes plaintext.
 
 The PRAGMAs encrypt only a new, empty database that no other connection uses, outside a transaction, and without MVCC. In other cases they return an error and change nothing. After the first of the two PRAGMAs, the connection refuses other statements until the second one is set. The first value belongs to that connection: if the connection closes first, the value is lost without an error. See [PRAGMA hexkey](sql-reference/pragmas.mdx#hexkey) for all the conditions.
 
@@ -662,7 +666,7 @@ $ cargo run -- --experimental-encryption \
 
 This URI can expose the key through process arguments, shell history, and command-line recording; it is not a protected secret-input channel.
 
-Encryption cannot be enabled or changed after a database has pages. The encrypted page size is selected in core `OpenOptions::page_size` or with `PRAGMA page_size` before the encryption PRAGMAs (4096 by default for new databases); page size and reserved bytes cannot change after that. Every open, connection, and attachment must authenticate its own credentials, including cached opens and empty databases before their first write. Existing encrypted files remain readable with their original cipher and key.
+Encryption cannot be enabled or changed after a database has pages. The encrypted page size is selected in core `OpenOptions::page_size` or with `PRAGMA page_size` before the encryption PRAGMAs (4096 by default for new databases); page size and reserved bytes cannot change after that. Every open, connection, and attachment must authenticate its own credentials, including cached opens. An empty encrypted database needs them before its first write too, but only while it stays open. Existing encrypted files remain readable with their original cipher and key.
 
 Use an attachment's own `cipher` and `hexkey` URI parameters. `ATTACH ... KEY` rejects non-NULL values before opening a target; use URI credentials instead. `KEY NULL` is accepted. Serialize concurrent opens of a fresh target until ATTACH completes. In-place VACUUM supports an encrypted main database, but rejects encrypted attached databases. VACUUM INTO produces plaintext unless its destination URI supplies `cipher` and `hexkey`. The encryption feature must be enabled to create an encrypted destination. Without it, only an attached database that was opened with its own `cipher` and `hexkey` can be copied to an encrypted destination. External restore hooks reject built-in encrypted databases. Sync encryption is not supported.
 
