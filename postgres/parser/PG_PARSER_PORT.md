@@ -5,7 +5,7 @@ copy of PostgreSQL's parser, whose trees reach Rust as protobuf. The
 feature `pg_parser` parses with turso-pg-parser instead: a Rust port of
 PostgreSQL's scanner and grammar, whose trees, statement boundaries and
 errors are PostgreSQL's own (it compares them with vanilla PostgreSQL,
-statement by statement, on about 530,000 statements). It builds one
+statement by statement, on about 570,000 statements). It builds one
 PostgreSQL major at a time, 18 by default, which is what turso gets. This
 note is for reviewers of the port.
 
@@ -31,7 +31,7 @@ the new path, not pg_query's.
 turso-pg-parser's four crates (`pg-parser`, `pg-ast`, `pg-lexer`,
 `pg-grammar-tables`) have no dependencies. The root `Cargo.toml` names
 them as git dependencies on the commit the port was tested against
-(`21d300687976` of https://github.com/avinassh/pg_parser); a release would name versions.
+(`504962b50e2e` of https://github.com/avinassh/pg_parser); a release would name versions.
 
 ## Layout
 

@@ -4381,17 +4381,17 @@ dependencies = [
 [[package]]
 name = "pg-ast"
 version = "0.0.0"
-source = "git+https://github.com/avinassh/pg_parser?rev=21d300687976ce1a7f1d1f2f23ac97609aeba791#21d300687976ce1a7f1d1f2f23ac97609aeba791"
+source = "git+https://github.com/avinassh/pg_parser?rev=504962b50e2ee4de8a471e05fa767708480c330c#504962b50e2ee4de8a471e05fa767708480c330c"
 
 [[package]]
 name = "pg-grammar-tables"
 version = "0.0.0"
-source = "git+https://github.com/avinassh/pg_parser?rev=21d300687976ce1a7f1d1f2f23ac97609aeba791#21d300687976ce1a7f1d1f2f23ac97609aeba791"
+source = "git+https://github.com/avinassh/pg_parser?rev=504962b50e2ee4de8a471e05fa767708480c330c#504962b50e2ee4de8a471e05fa767708480c330c"
 
 [[package]]
 name = "pg-lexer"
 version = "0.0.0"
-source = "git+https://github.com/avinassh/pg_parser?rev=21d300687976ce1a7f1d1f2f23ac97609aeba791#21d300687976ce1a7f1d1f2f23ac97609aeba791"
+source = "git+https://github.com/avinassh/pg_parser?rev=504962b50e2ee4de8a471e05fa767708480c330c#504962b50e2ee4de8a471e05fa767708480c330c"
 dependencies = [
  "pg-grammar-tables",
 ]
@@ -4399,7 +4399,7 @@ dependencies = [
 [[package]]
 name = "pg-parser"
 version = "0.0.0"
-source = "git+https://github.com/avinassh/pg_parser?rev=21d300687976ce1a7f1d1f2f23ac97609aeba791#21d300687976ce1a7f1d1f2f23ac97609aeba791"
+source = "git+https://github.com/avinassh/pg_parser?rev=504962b50e2ee4de8a471e05fa767708480c330c#504962b50e2ee4de8a471e05fa767708480c330c"
 dependencies = [
  "pg-ast",
  "pg-grammar-tables",

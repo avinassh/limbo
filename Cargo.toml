@@ -190,10 +190,10 @@ pg_query = "18.1"
 # `pg_parser` feature (postgres/parser/PG_PARSER_PORT.md). For the port they
 # are git dependencies on the commit the port was tested against; a release
 # would name a version.
-pg-parser = { git = "https://github.com/avinassh/pg_parser", rev = "21d300687976ce1a7f1d1f2f23ac97609aeba791" }
-pg-ast = { git = "https://github.com/avinassh/pg_parser", rev = "21d300687976ce1a7f1d1f2f23ac97609aeba791" }
-pg-lexer = { git = "https://github.com/avinassh/pg_parser", rev = "21d300687976ce1a7f1d1f2f23ac97609aeba791" }
-pg-grammar-tables = { git = "https://github.com/avinassh/pg_parser", rev = "21d300687976ce1a7f1d1f2f23ac97609aeba791" }
+pg-parser = { git = "https://github.com/avinassh/pg_parser", rev = "504962b50e2ee4de8a471e05fa767708480c330c" }
+pg-ast = { git = "https://github.com/avinassh/pg_parser", rev = "504962b50e2ee4de8a471e05fa767708480c330c" }
+pg-lexer = { git = "https://github.com/avinassh/pg_parser", rev = "504962b50e2ee4de8a471e05fa767708480c330c" }
+pg-grammar-tables = { git = "https://github.com/avinassh/pg_parser", rev = "504962b50e2ee4de8a471e05fa767708480c330c" }
 
 criterion = "0.5.0"
 codspeed-criterion-compat = "4.2.1"
