@@ -51,7 +51,7 @@ const RBRACKET: TokenCode = b']' as TokenCode;
 /// `Connection::execute` runs `1+(1+(...))` on a 2 MiB stack up to 100
 /// levels (depth 106) and overflows it at 101. The limit allows 94 levels.
 /// A release build needs far less (PG_PARSER_PORT.md, "The depth limit").
-pub const MAX_TREE_DEPTH: usize = 100;
+const MAX_TREE_DEPTH: usize = 100;
 
 /// A parsed SQL string: turso-pg-parser's tree, which owns its own copy
 /// of the source, and the notices the parser raised.
