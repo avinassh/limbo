@@ -7561,6 +7561,8 @@ dependencies = [
  "pg-parser",
  "pg_query",
  "phf",
+ "serde_json",
+ "sqltest",
  "thiserror 2.0.16",
  "turso_ast",
  "turso_pg_catalog",
