@@ -31,6 +31,42 @@ pub fn parse(input: &str) -> Result<TestFile, ParseError> {
     parse_with_lint(input, &reject_compat_gap)
 }
 
+/// The SQL of a setup block or of a test.
+#[derive(Debug)]
+pub struct SqlBlock {
+    /// `setup` or `test`.
+    pub kind: &'static str,
+    pub name: String,
+    /// The one backend that the block runs on, if `@backend` names one.
+    pub backend: Option<Backend>,
+    /// The SQL, with its macros expanded.
+    pub sql: String,
+}
+
+/// The SQL of each setup block and each test of a `.sqltest` file, without
+/// the expected results, for tools that read the SQL of the tests. The gap
+/// lints are on, as `--compat-gaps` sets them. The setups come first, sorted
+/// by name, because the file keeps them in a map. The tests follow in the
+/// order of the file. Snapshot and matrix cases are not included.
+pub fn setup_and_test_sql(input: &str) -> Result<Vec<SqlBlock>, ParseError> {
+    let file = parse_with_lint(input, &crate::gap::lint(true))?;
+    let mut setups: Vec<_> = file.setups.into_iter().collect();
+    setups.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let setups = setups.into_iter().map(|(name, setup)| SqlBlock {
+        kind: "setup",
+        name,
+        backend: setup.backend,
+        sql: setup.sql,
+    });
+    let tests = file.tests.into_iter().map(|test| SqlBlock {
+        kind: "test",
+        name: test.name,
+        backend: test.modifiers.backend,
+        sql: test.sql,
+    });
+    Ok(setups.chain(tests).collect())
+}
+
 /// Parse a `.sqltest` file from source and run `lint` on each test. A lint
 /// error points at the name of the test.
 pub(crate) fn parse_with_lint(input: &str, lint: TestLint<'_>) -> Result<TestFile, ParseError> {
