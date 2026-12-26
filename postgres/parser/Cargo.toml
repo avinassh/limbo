@@ -27,6 +27,8 @@ turso_pg_catalog = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+serde_json = { workspace = true }
+sqltest = { path = "../../testing/sqltest" }
 
 [features]
 default = ["pg_query"]
