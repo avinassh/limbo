@@ -27,6 +27,20 @@ const LPAREN: TokenCode = b'(' as TokenCode;
 const RPAREN: TokenCode = b')' as TokenCode;
 const DOT: TokenCode = b'.' as TokenCode;
 
+/// The deepest tree, as [`ParseOutput::max_depth`] counts it (nodes and
+/// non-empty lists), that [`parse`] gives to the rest of turso. The
+/// translator and several helpers recurse once for each level of a tree,
+/// and tursopg runs each statement on a thread with a 2 MiB stack.
+///
+/// 100 keeps every tree that pg_query gives. Its protobuf decoder takes at
+/// most 100 nested messages, two for each node, so pg_query fails on
+/// `SELECT 1+(1+(...))` from 47 levels on (depth 53 here), on 47 nested
+/// function calls, `NOT`s, `coalesce`s or arrays (depth 99; the deepest it
+/// takes, at 46 levels, is 97), on 16 nested scalar subqueries (depth 69)
+/// and on 24 nested `CASE`s (depth 77). PG_PARSER_PORT.md, "The depth
+/// limit", gives the stack that the translator needs for such trees.
+const MAX_TREE_DEPTH: usize = 100;
+
 /// A parsed SQL string: turso-pg-parser's tree, which owns its own copy
 /// of the source, and the notices the parser raised.
 pub struct ParseResult {
@@ -64,6 +78,15 @@ impl fmt::Debug for ParseResult {
 pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
     let output = pg_parser::parse(sql, &ParseOptions::default())
         .map_err(|failure| parse_error(failure.error))?;
+    // FIXME(pg-parse-tree): PostgreSQL takes a statement that nests more deeply. A translator
+    // that does not recurse for each level of the tree would let tursopg take it too. The
+    // error is the one that the pg_query path gives when prost refuses the tree.
+    if output.max_depth() > MAX_TREE_DEPTH {
+        return Err(ParseError::sqlstate(
+            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            "statement nests more deeply than the parser of tursopg accepts",
+        ));
+    }
     Ok(ParseResult { output })
 }
 
@@ -951,4 +974,65 @@ pub(crate) fn keyword_requires_quoting(ident: &str) -> bool {
     pg_lexer::keywords::lookup(ident.as_bytes()).is_some_and(|keyword| {
         pg_lexer::keywords::keyword(keyword).category != KeywordCategory::Unreserved
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse, split_statements, ParseError, MAX_TREE_DEPTH};
+
+    const TOO_DEEP: &str = "statement nests more deeply than the parser of tursopg accepts";
+
+    /// `1+(1+(...))` with `levels` levels, whose tree is deeper for each
+    /// level.
+    fn nested_arithmetic(levels: usize) -> String {
+        format!("SELECT {}1{}", "1+(".repeat(levels), ")".repeat(levels))
+    }
+
+    #[test]
+    fn a_tree_as_deep_as_the_limit_is_parsed_and_a_deeper_one_is_refused() {
+        let levels = (1..)
+            .find(|&levels| {
+                let parsed = pg_parser::parse(
+                    &nested_arithmetic(levels + 1),
+                    &pg_parser::ParseOptions::default(),
+                )
+                .unwrap();
+                parsed.max_depth() > MAX_TREE_DEPTH
+            })
+            .unwrap();
+        let parsed = parse(&nested_arithmetic(levels)).unwrap();
+        assert!(parsed.output().max_depth() <= MAX_TREE_DEPTH);
+        let error = parse(&nested_arithmetic(levels + 1)).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ParseError::Sqlstate { sqlstate: "0A000", message, .. } if message == TOO_DEEP
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// split_statements does not walk the trees, so it takes trees of any
+    /// depth, as pg_query's splitter does.
+    #[test]
+    fn split_statements_takes_trees_deeper_than_the_limit() {
+        let deep = nested_arithmetic(MAX_TREE_DEPTH);
+        let statements = split_statements(&format!("{deep}; SELECT 2")).unwrap();
+        assert_eq!(statements, [deep, "SELECT 2".to_string()]);
+    }
+
+    /// A statement nested far more deeply than the limit is refused with an
+    /// error, and not with a stack overflow, on the 2 MiB stack that tursopg
+    /// runs a statement on.
+    #[test]
+    fn a_statement_nested_far_too_deeply_is_refused_on_a_2_mib_stack() {
+        let sql = format!("SELECT 1{}", " + 1".repeat(100_000));
+        let error = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || parse(&sql).map(|_| ()).unwrap_err().to_string())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(error, TOO_DEEP);
+    }
 }
