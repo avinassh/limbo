@@ -1,13 +1,21 @@
 // The build script of the copy of pg_query, which builds libpg_query. See
-// pg_query/VENDORED.md.
+// pg_query/VENDORED.md. Only the feature `pg_query` builds it: the feature
+// `pg_parser` alone parses with turso-pg-parser, which is all Rust.
 
-use fs_extra::dir::CopyOptions;
-use glob::glob;
-use std::collections::hash_map::DefaultHasher;
-use std::env;
-use std::hash::Hasher;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "pg_query")]
+use {
+    fs_extra::dir::CopyOptions,
+    glob::glob,
+    std::collections::hash_map::DefaultHasher,
+    std::env,
+    std::hash::Hasher,
+    std::path::{Path, PathBuf},
+};
 
+#[cfg(not(feature = "pg_query"))]
+fn main() {}
+
+#[cfg(feature = "pg_query")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let build_path = Path::new("pg_query").join("libpg_query");
@@ -142,6 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Hash the contents of all files under the given paths to detect changes.
+#[cfg(feature = "pg_query")]
 fn hash_source_paths(paths: &[PathBuf]) -> String {
     let mut hasher = DefaultHasher::new();
     for path in paths {
@@ -150,6 +159,7 @@ fn hash_source_paths(paths: &[PathBuf]) -> String {
     format!("{:x}", hasher.finish())
 }
 
+#[cfg(feature = "pg_query")]
 fn hash_path(hasher: &mut DefaultHasher, path: &Path) {
     if path.is_file() {
         if let Ok(contents) = std::fs::read(path) {

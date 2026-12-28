@@ -1,13 +1,17 @@
 #![deny(unsafe_code)]
 
+#[cfg(not(feature = "pg_parser"))]
 pub mod cmdtag;
+#[cfg(not(feature = "pg_parser"))]
 pub mod copy;
+#[cfg(not(feature = "pg_parser"))]
 mod create_function;
 // The generated file has one constant per line, which rustfmt would split.
 #[rustfmt::skip]
 pub mod errcodes;
 pub mod datetime_unit;
 mod identifier_list;
+#[cfg(not(feature = "pg_parser"))]
 mod names;
 // A copy of the crate pg_query: see pg_query/VENDORED.md. The copy keeps the
 // upstream code. Thus rustfmt does not format it, and clippy allows the lints
@@ -21,24 +25,88 @@ mod names;
     clippy::redundant_field_names
 )]
 #[rustfmt::skip]
+#[cfg(feature = "pg_query")]
 pub mod pg_query;
+#[cfg(not(feature = "pg_parser"))]
 mod policy_condition;
+#[cfg(not(feature = "pg_parser"))]
 pub mod prepared;
+#[cfg(not(feature = "pg_parser"))]
 mod recursion;
 pub use names::schema_qualifier;
+#[cfg(not(feature = "pg_parser"))]
 use pg_query::NodeEnum;
+#[cfg(not(feature = "pg_parser"))]
 pub use pg_query::ParseResult;
 use thiserror::Error;
 
+#[cfg(not(feature = "pg_parser"))]
 mod stored_index;
+#[cfg(not(feature = "pg_parser"))]
 mod stored_table;
+#[cfg(not(feature = "pg_parser"))]
 pub mod translator;
+#[cfg(not(feature = "pg_parser"))]
 mod type_name;
+#[cfg(not(feature = "pg_parser"))]
 pub mod type_stmt;
+
+#[cfg(not(any(feature = "pg_query", feature = "pg_parser")))]
+compile_error!("turso_pg_parser needs a parser: the feature `pg_query` (a default) or `pg_parser`");
+
+// With the feature `pg_parser`, the modules that read parse trees are the
+// ones under pg_parser/, which read turso-pg-parser's trees through views
+// (PG_PARSER_PORT.md). They take the place of the modules above, under the
+// same names, so that the rest of the crate and its users do not change.
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/cmdtag.rs"]
+pub mod cmdtag;
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/copy.rs"]
+pub mod copy;
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/create_function.rs"]
+mod create_function;
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/names.rs"]
+mod names;
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/policy_condition.rs"]
+mod policy_condition;
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/prepared.rs"]
+pub mod prepared;
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/recursion.rs"]
+mod recursion;
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/stored_index.rs"]
+mod stored_index;
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/stored_table.rs"]
+mod stored_table;
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/translator.rs"]
+pub mod translator;
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/type_name.rs"]
+mod type_name;
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/type_stmt.rs"]
+pub mod type_stmt;
+// What this file does with pg_query's trees and tokens, done with
+// turso-pg-parser's: parsing, the statement list, the scans and the
+// questions the frontend asks about a statement.
+#[cfg(feature = "pg_parser")]
+#[path = "pg_parser/lib.rs"]
+mod with_pg_parser;
+#[cfg(feature = "pg_parser")]
+pub use with_pg_parser::*;
 
 pub use pg_query_error::PgQueryError;
 
 mod pg_query_error {
+    #[cfg(feature = "pg_query")]
     use crate::pg_query;
 
     /// An error of pg_query, such as SQL that PostgreSQL's grammar refuses.
@@ -47,6 +115,7 @@ mod pg_query_error {
     #[derive(Debug)]
     pub struct PgQueryError(String);
 
+    #[cfg(feature = "pg_query")]
     impl From<pg_query::Error> for PgQueryError {
         fn from(error: pg_query::Error) -> Self {
             Self(error.to_string())
@@ -139,6 +208,7 @@ pub use stored_table::{
 pub use type_name::{parse_type_name, TypeNameError, WrittenTypeName};
 
 /// Parse a PostgreSQL SQL statement using pg_query
+#[cfg(not(feature = "pg_parser"))]
 pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
     pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).map_err(parse_error)
 }
@@ -146,6 +216,7 @@ pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
 /// Parses a CREATE TABLE or ALTER TABLE statement, but does not truncate the
 /// engine names of its relations. The statement is the stored text of a table,
 /// or a statement with foreign keys that name their tables by engine name.
+#[cfg(not(feature = "pg_parser"))]
 pub fn parse_stored_table(sql: &str) -> Result<ParseResult, ParseError> {
     let mut parsed = parse(sql)?;
     for raw in &mut parsed.protobuf.stmts {
@@ -166,6 +237,7 @@ pub fn parse_stored_table(sql: &str) -> Result<ParseResult, ParseError> {
 
 /// Puts back the engine name of `relation` from `sql` if pg_query truncated
 /// it.
+#[cfg(not(feature = "pg_parser"))]
 fn restore_engine_name(
     sql: &str,
     relation: &mut pg_query::protobuf::RangeVar,
@@ -188,6 +260,7 @@ fn restore_engine_name(
 
 /// The error for SQL that pg_query refuses. pg_query gives only the message
 /// of PostgreSQL's error, so the SQLSTATE is 42601 unless [GRAMMAR_ERRORS] lists the message.
+#[cfg(not(feature = "pg_parser"))]
 fn parse_error(error: pg_query::Error) -> ParseError {
     match error {
         pg_query::Error::Parse(message) | pg_query::Error::Scan(message) => {
@@ -211,6 +284,7 @@ fn parse_error(error: pg_query::Error) -> ParseError {
 
 /// PostgreSQL 18 raw parser errors that are not syntax errors, with their SQLSTATE.
 /// `%s` and `%d` match any text.
+#[cfg(not(feature = "pg_parser"))]
 const GRAMMAR_ERRORS: &[(&str, &str)] = {
     use crate::errcodes::*;
     &[
@@ -255,6 +329,7 @@ const GRAMMAR_ERRORS: &[(&str, &str)] = {
 };
 
 /// Whether `message` matches the printf `format`, where `%s` and `%d` match any text.
+#[cfg(not(feature = "pg_parser"))]
 fn matches_format(format: &str, message: &str) -> bool {
     let mut parts = format.split("%s").flat_map(|part| part.split("%d"));
     let Some(first) = parts.next() else {
@@ -277,6 +352,7 @@ fn matches_format(format: &str, message: &str) -> bool {
 }
 
 /// Whether the first statement in `parsed` sends rows to the client.
+#[cfg(not(feature = "pg_parser"))]
 pub fn returns_rows(parsed: &ParseResult) -> bool {
     match first_statement(parsed) {
         Some(NodeEnum::SelectStmt(select)) => select.into_clause.is_none(),
@@ -301,12 +377,14 @@ pub fn returns_rows(parsed: &ParseResult) -> bool {
     }
 }
 
+#[cfg(not(feature = "pg_parser"))]
 fn first_statement(parsed: &ParseResult) -> Option<&NodeEnum> {
     parsed.protobuf.stmts.first()?.stmt.as_ref()?.node.as_ref()
 }
 
 /// The byte offset in the source at which each statement of `parsed`
 /// starts, in order.
+#[cfg(not(feature = "pg_parser"))]
 pub fn statement_starts(parsed: &ParseResult) -> Vec<usize> {
     parsed
         .protobuf
@@ -322,6 +400,7 @@ pub fn statement_starts(parsed: &ParseResult) -> Vec<usize> {
 /// The parser knows that the semicolons in the BEGIN ATOMIC body of CREATE
 /// FUNCTION do not end the statement. Text with a syntax error is an error,
 /// because PostgreSQL runs none of the statements in it.
+#[cfg(not(feature = "pg_parser"))]
 pub fn split_statements(sql: &str) -> Result<Vec<String>, ParseError> {
     let parts = pg_query::split_with_parser(sql).map_err(|e| ParseError::PgQuery(e.into()))?;
     Ok(parts
@@ -332,17 +411,20 @@ pub fn split_statements(sql: &str) -> Result<Vec<String>, ParseError> {
 }
 
 /// Get tables referenced in a query
+#[cfg(not(feature = "pg_parser"))]
 pub fn get_tables(sql: &str) -> Result<Vec<String>, ParseError> {
     let result = parse(sql)?;
     Ok(result.tables())
 }
 
 /// Normalize a query (replace constants with $1, $2, etc.)
+#[cfg(not(feature = "pg_parser"))]
 pub fn normalize(sql: &str) -> Result<String, ParseError> {
     pg_query::normalize(sql).map_err(|e| ParseError::PgQuery(e.into()))
 }
 
 /// Get a fingerprint for a query (for caching/deduplication)
+#[cfg(not(feature = "pg_parser"))]
 pub fn fingerprint(sql: &str) -> Result<String, ParseError> {
     pg_query::fingerprint(
         sql,
@@ -384,6 +466,7 @@ fn sequence_name_text(parts: &[&str]) -> String {
 /// The unqualified type names (byte offset and name) of a CREATE TABLE, ALTER TABLE, CREATE
 /// POLICY, CREATE INDEX or CREATE DOMAIN statement. These statements store their text. Empty for
 /// other statements.
+#[cfg(not(feature = "pg_parser"))]
 pub fn unqualified_type_names_of_table_statement(
     parse_result: &ParseResult,
 ) -> Vec<(usize, String)> {
@@ -409,6 +492,7 @@ pub fn unqualified_type_names_of_table_statement(
 }
 
 /// The fields of a serialized `TypeName` node.
+#[cfg(not(feature = "pg_parser"))]
 const TYPE_NAME_FIELDS: [&str; 8] = [
     "array_bounds",
     "location",
@@ -420,6 +504,7 @@ const TYPE_NAME_FIELDS: [&str; 8] = [
     "typmods",
 ];
 
+#[cfg(not(feature = "pg_parser"))]
 fn collect_unqualified_type_names(value: &serde_json::Value, names: &mut Vec<(usize, String)>) {
     match value {
         serde_json::Value::Object(object) => {
@@ -444,6 +529,7 @@ fn collect_unqualified_type_names(value: &serde_json::Value, names: &mut Vec<(us
 }
 
 /// The location and name of a serialized `TypeName` with one name.
+#[cfg(not(feature = "pg_parser"))]
 fn unqualified_type_name(
     type_name: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<(usize, String)> {
@@ -494,6 +580,7 @@ pub fn name_added_constraint(sql: &str, location: usize, name: &str) -> String {
 /// identity column keeps its kind and gets a `SEQUENCE NAME` option. A table
 /// is loaded from its stored text, so the text has to name the sequence when
 /// the sequence is not named `<table>_<column>_seq`.
+#[cfg(not(feature = "pg_parser"))]
 pub fn write_out_serial_column(
     sql: &str,
     column: &str,
@@ -572,6 +659,7 @@ pub fn write_out_serial_column(
 /// `sql`, a CREATE TABLE statement, with its table named `name` and no
 /// schema, as the text that the schema stores. A UNIQUE constraint that repeats the
 /// PRIMARY KEY is dropped.
+#[cfg(not(feature = "pg_parser"))]
 pub fn name_create_table(sql: &str, name: &str) -> Result<String, ParseError> {
     let mut parse_result = parse(sql)?;
     let create = parse_result
@@ -601,6 +689,7 @@ pub fn name_create_table(sql: &str, name: &str) -> Result<String, ParseError> {
 
 /// The schema, if the statement names one, and the name of the table that
 /// a CREATE TABLE statement creates.
+#[cfg(not(feature = "pg_parser"))]
 pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
     use pg_query::NodeRef;
 
@@ -635,6 +724,7 @@ pub enum StatementTarget {
 /// EXISTS, which core checks for
 /// [`translator::create_table_if_not_exists_name`], and for CREATE TEMPORARY
 /// TABLE, which the translation refuses.
+#[cfg(not(feature = "pg_parser"))]
 pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::{ObjectType, RangeVar};
@@ -685,6 +775,7 @@ pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
 /// The schema, if the statement names one, the table, the column and the new type of
 /// `ALTER TABLE t ALTER COLUMN c TYPE type`. None for other statements, and when the
 /// translator cannot write the type.
+#[cfg(not(feature = "pg_parser"))]
 pub fn altered_column_type(
     parse_result: &ParseResult,
 ) -> Option<(Option<String>, String, String, turso_ast::Type)> {
@@ -718,6 +809,7 @@ pub fn altered_column_type(
 /// The schema, if the statement names one, and name of the table being
 /// altered, when the statement is `ALTER TABLE t ADD COLUMN` or `ALTER TABLE
 /// t ADD CONSTRAINT`. Returns None for all other statements.
+#[cfg(not(feature = "pg_parser"))]
 pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::AlterTableType;
@@ -746,6 +838,7 @@ pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<Strin
 
 /// Returns the (schema, table) of a positional VALUES INSERT (no explicit column list).
 /// Returns None for any other statement, for INSERT with a column list, or for DEFAULT VALUES.
+#[cfg(not(feature = "pg_parser"))]
 pub fn positional_insert_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
     use pg_query::NodeRef;
 
@@ -767,6 +860,7 @@ pub fn positional_insert_table(parse_result: &ParseResult) -> Option<(Option<Str
 /// DELETE, joins with the target: the schema each name has, if any, and the
 /// name itself, in the order they are written. It leaves out a relation that
 /// only a subquery or a CTE names.
+#[cfg(not(feature = "pg_parser"))]
 pub fn write_from_relations(parse_result: &ParseResult) -> Vec<(Option<String>, String)> {
     use pg_query::NodeRef;
 
@@ -812,6 +906,7 @@ pub struct ForeignKeyTable {
 /// statement refer to, in the order they are written. This function does not
 /// change `parse_result`. It takes it as mutable only because it shares its
 /// walk with `parse_stored_table`, which changes names.
+#[cfg(not(feature = "pg_parser"))]
 pub fn foreign_key_tables(parse_result: &mut ParseResult) -> Vec<ForeignKeyTable> {
     let mut tables = Vec::new();
     for stmt in &mut parse_result.protobuf.stmts {
@@ -834,6 +929,7 @@ pub fn foreign_key_tables(parse_result: &mut ParseResult) -> Vec<ForeignKeyTable
 /// the only list of the nodes that can hold a foreign key. `foreign_key_tables`
 /// and `parse_stored_table` must find the same tables, else a long parent name
 /// stays truncated and a foreign key can refer to the wrong table.
+#[cfg(not(feature = "pg_parser"))]
 fn visit_foreign_key_tables<E>(
     node: &mut pg_query::protobuf::Node,
     visit: &mut impl FnMut(&mut pg_query::protobuf::RangeVar) -> Result<(), E>,
@@ -892,6 +988,7 @@ pub struct RegConstant {
 /// when it analyzes the statement, so a view, a default, a check or an index
 /// keeps the oid and not the name. Other statements are not stored, and give
 /// no constants.
+#[cfg(not(feature = "pg_parser"))]
 pub fn reg_constants_to_resolve(parse_result: &ParseResult) -> Vec<RegConstant> {
     let mut stored = StoredExpressions::default();
     for stmt in &parse_result.protobuf.stmts {
@@ -929,6 +1026,7 @@ pub struct StringArgument {
 /// The string constant arguments of the function calls in the stored expressions of a
 /// CREATE TABLE, ALTER TABLE, CREATE POLICY, CREATE INDEX or CREATE DOMAIN statement. None for
 /// others.
+#[cfg(not(feature = "pg_parser"))]
 pub fn string_arguments_of_table_statement(parse_result: &ParseResult) -> Vec<StringArgument> {
     let mut stored = StoredExpressions::default();
     for stmt in &parse_result.protobuf.stmts {
@@ -981,6 +1079,7 @@ pub fn string_arguments_of_table_statement(parse_result: &ParseResult) -> Vec<St
 /// What a statement stores: its expressions, and the string defaults of regclass columns
 /// and of other columns.
 #[derive(Default)]
+#[cfg(not(feature = "pg_parser"))]
 struct StoredExpressions<'a> {
     expressions: Vec<&'a NodeEnum>,
     defaults: Vec<RegConstant>,
@@ -998,6 +1097,7 @@ pub struct NamedTypeConstant {
 }
 
 /// The stored string constants of a type other than regclass or regtype, in written order.
+#[cfg(not(feature = "pg_parser"))]
 pub fn named_type_constants(parse_result: &ParseResult) -> Vec<NamedTypeConstant> {
     let mut stored = StoredExpressions::default();
     for stmt in &parse_result.protobuf.stmts {
@@ -1025,6 +1125,7 @@ pub fn named_type_constants(parse_result: &ParseResult) -> Vec<NamedTypeConstant
 }
 
 /// `node` when it is a string constant, read as `type_name`. None for a name with `%TYPE`.
+#[cfg(not(feature = "pg_parser"))]
 fn named_type_constant(
     type_name: &pg_query::protobuf::TypeName,
     node: &NodeEnum,
@@ -1057,6 +1158,7 @@ fn named_type_constant(
 }
 
 /// The expressions that `node`, a statement or a part of one, stores.
+#[cfg(not(feature = "pg_parser"))]
 fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpressions<'a>) {
     let nodes = |nodes: &'a [pg_query::protobuf::Node], stored: &mut StoredExpressions<'a>| {
         for node in nodes {
@@ -1108,6 +1210,7 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
 }
 
 /// The USING and WITH CHECK conditions of a policy, where it has them.
+#[cfg(not(feature = "pg_parser"))]
 fn policy_conditions<'a>(
     qual: &'a Option<Box<pg_query::protobuf::Node>>,
     with_check: &'a Option<Box<pg_query::protobuf::Node>>,
@@ -1118,6 +1221,7 @@ fn policy_conditions<'a>(
 }
 
 /// The string constants that `constraints` give as defaults of a column of `type_name`.
+#[cfg(not(feature = "pg_parser"))]
 fn collect_default_constants(
     type_name: Option<&pg_query::protobuf::TypeName>,
     constraints: &[pg_query::protobuf::Node],
@@ -1144,6 +1248,7 @@ fn collect_default_constants(
     }
 }
 
+#[cfg(not(feature = "pg_parser"))]
 fn reg_kind(type_name: &pg_query::protobuf::TypeName) -> Option<RegKind> {
     let names: Vec<&str> = type_name
         .names
@@ -1160,6 +1265,7 @@ fn reg_kind(type_name: &pg_query::protobuf::TypeName) -> Option<RegKind> {
     }
 }
 
+#[cfg(not(feature = "pg_parser"))]
 fn string_constant(node: &NodeEnum, kind: RegKind) -> Option<RegConstant> {
     use pg_query::protobuf::a_const::Val;
 
@@ -1178,6 +1284,7 @@ fn string_constant(node: &NodeEnum, kind: RegKind) -> Option<RegConstant> {
 
 /// The constant of `node` when it is a string constant cast to regclass or
 /// regtype.
+#[cfg(not(feature = "pg_parser"))]
 fn reg_constant(node: pg_query::NodeRef) -> Option<RegConstant> {
     let pg_query::NodeRef::TypeCast(cast) = node else {
         return None;
@@ -1188,6 +1295,7 @@ fn reg_constant(node: pg_query::NodeRef) -> Option<RegConstant> {
 
 /// `sql` with the string constant that starts at byte offset `location`
 /// replaced by the constant `text`.
+#[cfg(not(feature = "pg_parser"))]
 pub fn replace_string_constant(
     sql: &str,
     location: usize,
@@ -1242,6 +1350,7 @@ pub fn name_at(sql: &str, location: usize, name: &str) -> Result<String, ParseEr
 
 /// The byte offset just past the identity constraint that starts at byte
 /// offset `location` of `sql`, with the options in parentheses after it.
+#[cfg(not(feature = "pg_parser"))]
 fn identity_constraint_end(sql: &str, location: usize) -> Result<usize, ParseError> {
     use pg_query::protobuf::Token;
 
@@ -1278,6 +1387,7 @@ fn identity_constraint_end(sql: &str, location: usize) -> Result<usize, ParseErr
 
 /// The byte offset just past the name that starts at byte offset
 /// `location` of `sql`, with the schema that may be in front of it.
+#[cfg(not(feature = "pg_parser"))]
 pub fn qualified_name_end(sql: &str, location: usize) -> Result<usize, ParseError> {
     use pg_query::protobuf::Token;
 
@@ -1305,6 +1415,7 @@ pub fn qualified_name_end(sql: &str, location: usize) -> Result<usize, ParseErro
 
 /// pg_query's scanner is the same lexer the PostgreSQL server uses, so its
 /// keyword classification matches server-side quote_identifier().
+#[cfg(not(feature = "pg_parser"))]
 fn keyword_requires_quoting(ident: &str) -> bool {
     use pg_query::protobuf::KeywordKind;
     let scan =
@@ -1318,7 +1429,9 @@ fn keyword_requires_quoting(ident: &str) -> bool {
     }
 }
 
-#[cfg(test)]
+// The tests run with pg_query only, until a later commit runs them on
+// both paths.
+#[cfg(all(test, not(feature = "pg_parser")))]
 mod tests {
     use super::*;
 

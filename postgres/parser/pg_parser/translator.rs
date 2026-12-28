@@ -21,6 +21,9 @@ use pg_query::{NodeRef, ParseResult};
 use turso_ast as ast;
 use turso_ast::GroupBy;
 
+// This file is included with `#[path]`, so its own modules are found from
+// pg_parser/, as from a mod.rs.
+#[path = "translator/type_names.rs"]
 mod type_names;
 
 /// Result of translating a PostgreSQL command, which may include
@@ -9610,5 +9613,7 @@ fn selected_value(source: &str) -> Result<pg_query::protobuf::Node, ParseError> 
     target.val.as_deref().cloned().ok_or_else(unsupported)
 }
 
+// The translator's tests, shared by both translators.
 #[cfg(test)]
+#[path = "../translator/tests.rs"]
 mod tests;

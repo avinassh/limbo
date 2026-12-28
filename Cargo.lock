@@ -4379,6 +4379,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg-ast"
+version = "0.0.0"
+source = "git+https://github.com/avinassh/pg_parser?rev=808b8b4a4a300e260afc80d586b82fa72fdbd7f2#808b8b4a4a300e260afc80d586b82fa72fdbd7f2"
+
+[[package]]
+name = "pg-deparse"
+version = "0.0.0"
+source = "git+https://github.com/avinassh/pg_parser?rev=808b8b4a4a300e260afc80d586b82fa72fdbd7f2#808b8b4a4a300e260afc80d586b82fa72fdbd7f2"
+dependencies = [
+ "pg-ast",
+ "pg-lexer",
+ "pg-parser",
+]
+
+[[package]]
+name = "pg-grammar-tables"
+version = "0.0.0"
+source = "git+https://github.com/avinassh/pg_parser?rev=808b8b4a4a300e260afc80d586b82fa72fdbd7f2#808b8b4a4a300e260afc80d586b82fa72fdbd7f2"
+
+[[package]]
+name = "pg-lexer"
+version = "0.0.0"
+source = "git+https://github.com/avinassh/pg_parser?rev=808b8b4a4a300e260afc80d586b82fa72fdbd7f2#808b8b4a4a300e260afc80d586b82fa72fdbd7f2"
+dependencies = [
+ "pg-grammar-tables",
+]
+
+[[package]]
+name = "pg-parser"
+version = "0.0.0"
+source = "git+https://github.com/avinassh/pg_parser?rev=808b8b4a4a300e260afc80d586b82fa72fdbd7f2#808b8b4a4a300e260afc80d586b82fa72fdbd7f2"
+dependencies = [
+ "pg-ast",
+ "pg-grammar-tables",
+ "pg-lexer",
+]
+
+[[package]]
 name = "pgwire"
 version = "0.36.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7471,6 +7509,11 @@ dependencies = [
  "fs_extra",
  "glob",
  "itertools 0.14.0",
+ "pg-ast",
+ "pg-deparse",
+ "pg-grammar-tables",
+ "pg-lexer",
+ "pg-parser",
  "prost 0.13.5",
  "prost-build",
  "serde",
