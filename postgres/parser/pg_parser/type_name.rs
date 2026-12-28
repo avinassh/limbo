@@ -2,9 +2,13 @@
 //! PostgreSQL's grammar.
 
 use crate::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_SYNTAX_ERROR};
-use crate::pg_query;
 use crate::ParseError;
-use pg_query::protobuf::{a_const, node::Node, Token, TypeName};
+use pg_ast::view::a_const::Val;
+use pg_ast::view::{NodeRef, View};
+use pg_ast::TypeName;
+
+const LPAREN: pg_grammar_tables::TokenCode = b'(' as pg_grammar_tables::TokenCode;
+const RPAREN: pg_grammar_tables::TokenCode = b')' as pg_grammar_tables::TokenCode;
 
 /// A type name as PostgreSQL's grammar reads it. The grammar turns the SQL
 /// spellings into the name of the pg_type row: `integer` is `int4`,
@@ -68,10 +72,10 @@ pub fn parse_type_name(text: &str) -> Result<WrittenTypeName, TypeNameError> {
     let parsed =
         crate::parse(&format!("SELECT CAST(NULL AS {text})")).map_err(TypeNameError::Hard)?;
     let type_name = cast_type_name(&parsed).ok_or_else(|| TypeNameError::Hard(invalid()))?;
-    if type_name.setof {
+    if type_name.setof() {
         return Err(TypeNameError::Invalid(invalid()));
     }
-    if type_name.pct_type {
+    if type_name.pct_type() {
         // FIXME(pg-type-name): `table.column%TYPE` names a column's type. The typer cannot look
         // up a column.
         return Err(TypeNameError::Hard(ParseError::sqlstate(
@@ -90,37 +94,35 @@ pub fn parse_type_name(text: &str) -> Result<WrittenTypeName, TypeNameError> {
 }
 
 /// The type name of the one cast of `SELECT CAST(NULL AS ...)`, or None.
-fn cast_type_name(parsed: &crate::ParseResult) -> Option<&TypeName> {
-    let [statement] = parsed.protobuf.stmts.as_slice() else {
+fn cast_type_name(parsed: &crate::ParseResult) -> Option<View<'_, TypeName>> {
+    let statements: Vec<_> = parsed.statements().collect();
+    let [statement] = statements.as_slice() else {
         return None;
     };
-    let Some(Node::SelectStmt(select)) = statement.stmt.as_ref().and_then(|s| s.node.as_ref())
-    else {
+    let Some(NodeRef::SelectStmt(select)) = statement.stmt() else {
         return None;
     };
-    let [target] = select.target_list.as_slice() else {
+    let targets: Vec<_> = select.target_list().iter().collect();
+    let [Some(NodeRef::ResTarget(target))] = targets.as_slice() else {
         return None;
     };
-    let Some(Node::ResTarget(target)) = target.node.as_ref() else {
-        return None;
-    };
-    let Some(Node::TypeCast(cast)) = target.val.as_ref().and_then(|val| val.node.as_ref()) else {
+    let Some(NodeRef::TypeCast(cast)) = target.val() else {
         return None;
     };
     let is_null_constant = matches!(
-        cast.arg.as_ref().and_then(|arg| arg.node.as_ref()),
-        Some(Node::AConst(constant)) if constant.isnull
+        cast.arg(),
+        Some(NodeRef::AConst(constant)) if constant.isnull()
     );
-    is_null_constant.then_some(cast.type_name.as_ref()?)
+    is_null_constant.then_some(cast.type_name()?)
 }
 
 /// None when the scanner of PostgreSQL cannot read `text`.
 fn closes_a_parenthesis_it_did_not_open(text: &str) -> Option<bool> {
     let mut depth = 0i32;
-    for token in pg_query::scan(text).ok()?.tokens {
-        match token.token() {
-            Token::Ascii40 => depth += 1,
-            Token::Ascii41 => depth -= 1,
+    for token in crate::scan(text).ok()?.tokens() {
+        match token.code {
+            LPAREN => depth += 1,
+            RPAREN => depth -= 1,
             _ => {}
         }
         if depth < 0 {
@@ -138,12 +140,15 @@ fn names_pg_catalog(text: &str) -> bool {
 }
 
 /// The parts of `type_name`, which `text` wrote.
-fn written_type_name(type_name: &TypeName, text: &str) -> Result<WrittenTypeName, ParseError> {
+fn written_type_name(
+    type_name: View<'_, TypeName>,
+    text: &str,
+) -> Result<WrittenTypeName, ParseError> {
     let mut names: Vec<String> = type_name
-        .names
+        .names()
         .iter()
-        .map(|name| match name.node.as_ref() {
-            Some(Node::String(name)) => name.sval.clone(),
+        .map(|name| match name {
+            Some(NodeRef::String(name)) => name.sval().to_string(),
             other => unreachable!("the grammar gives a type name of strings, not {other:?}"),
         })
         .collect();
@@ -169,11 +174,11 @@ fn written_type_name(type_name: &TypeName, text: &str) -> Result<WrittenTypeName
         }
     };
     let modifiers = type_name
-        .typmods
+        .typmods()
         .iter()
-        .map(|modifier| match modifier.node.as_ref() {
-            Some(Node::AConst(constant)) => match constant.val.as_ref() {
-                Some(a_const::Val::Ival(integer)) => Some(i64::from(integer.ival)),
+        .map(|modifier| match modifier {
+            Some(NodeRef::AConst(constant)) => match constant.val() {
+                Some(Val::Ival(integer)) => Some(i64::from(integer)),
                 _ => None,
             },
             _ => None,
@@ -187,7 +192,7 @@ fn written_type_name(type_name: &TypeName, text: &str) -> Result<WrittenTypeName
                 format!("a type modifier that is not an integer is not supported: \"{text}\""),
             )
         })?;
-    let array_dimensions = u32::try_from(type_name.array_bounds.len())
+    let array_dimensions = u32::try_from(type_name.array_bounds().len())
         .expect("the grammar gives fewer array bounds than u32::MAX");
     Ok(WrittenTypeName {
         catalog,
