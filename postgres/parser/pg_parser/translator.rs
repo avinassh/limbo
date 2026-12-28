@@ -9275,7 +9275,7 @@ fn selected_value(source: &str) -> Result<(pg_ast::Ast, pg_ast::NodeId), ParseEr
 
 /// The node `id` of `tree`, which holds it: a node of the parse that `tree`
 /// copies, or one added to it.
-fn built<T: pg_ast::NodeKind>(
+pub(crate) fn built<T: pg_ast::NodeKind>(
     tree: &pg_ast::Ast,
     id: pg_ast::Id<T>,
 ) -> Result<View<'_, T>, ParseError> {
