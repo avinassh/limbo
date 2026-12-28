@@ -7396,40 +7396,39 @@ fn try_extract_create_schema(
 /// goes to the new schema, an object named with another schema is an error,
 /// and the statements run grouped by kind, so that a view can come before
 /// the table it reads.
-fn create_schema_elements(
-    elements: &[pg_query::protobuf::Node],
-    schema: &str,
-) -> Result<Vec<String>, ParseError> {
-    use pg_query::NodeEnum;
-
+fn create_schema_elements(elements: ListRef<'_>, schema: &str) -> Result<Vec<String>, ParseError> {
+    // The schemas are set in a copy of the arena, made once for all elements: the parse
+    // may only be read.
+    let mut tree: Option<pg_ast::Ast> = None;
     let mut elements = elements
         .iter()
         .map(|element| {
-            let mut element = element
-                .node
-                .clone()
-                .expect("CREATE SCHEMA elements are statements");
-            let (order, relation) = match &mut element {
-                NodeEnum::CreateSeqStmt(stmt) => (0, stmt.sequence.as_mut()),
-                NodeEnum::CreateStmt(stmt) => (1, stmt.relation.as_mut()),
-                NodeEnum::ViewStmt(stmt) => (2, stmt.view.as_mut()),
-                NodeEnum::IndexStmt(stmt) => (3, stmt.relation.as_mut()),
-                NodeEnum::CreateTrigStmt(stmt) => (4, stmt.relation.as_mut()),
-                NodeEnum::GrantStmt(_) => (5, None),
+            let element = element.expect("CREATE SCHEMA elements are statements");
+            let tree = tree.get_or_insert_with(|| element.ast().clone());
+            let (order, relation) = match element {
+                NodeRef::CreateSeqStmt(stmt) => (0, stmt.sequence()),
+                NodeRef::CreateStmt(stmt) => (1, stmt.relation()),
+                NodeRef::ViewStmt(stmt) => (2, stmt.view()),
+                NodeRef::IndexStmt(stmt) => (3, stmt.relation()),
+                NodeRef::CreateTrigStmt(stmt) => (4, stmt.relation()),
+                NodeRef::GrantStmt(_) => (5, None),
                 other => unreachable!("CREATE SCHEMA cannot contain {other:?}"),
             };
             if let Some(relation) = relation {
-                if relation.schemaname.is_empty() {
-                    relation.schemaname = schema.to_string();
-                } else if relation.schemaname != schema {
+                let relation_schema = relation.schemaname().unwrap_or_default();
+                if relation_schema.is_empty() {
+                    let schemaname = tree
+                        .strs_mut()
+                        .push(schema)
+                        .map_err(|_| ParseError::internal_error("no room for a string in the tree"))?;
+                    tree.get_mut(relation.id()).schemaname = Some(schemaname);
+                } else if relation_schema != schema {
                     return Err(ParseError::sqlstate(ERRCODE_INVALID_SCHEMA_DEFINITION, format!(
-                            "CREATE specifies a schema ({}) different from the one being created ({schema})",
-                            relation.schemaname
+                            "CREATE specifies a schema ({relation_schema}) different from the one being created ({schema})"
                         )));
                 }
             }
-            let sql = element
-                .deparse(pg_query::DeparseOptions::default())
+            let sql = pg_deparse::deparse_stmt(tree, element.id())
                 .map_err(|e| ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED, e.to_string()))?;
             Ok((order, sql))
         })
