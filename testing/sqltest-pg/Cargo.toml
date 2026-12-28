@@ -21,3 +21,7 @@ tokio = { workspace = true, features = ["full"] }
 # Turns on the SQL functions that the tursopg server also has.
 turso_core = { workspace = true, default-features = true, features = ["fs", "fts"] }
 turso_pg = { workspace = true }
+
+[features]
+# Parse with turso-pg-parser. See the feature with the same name in turso_pg_parser.
+pg_parser = ["turso_pg/pg_parser"]

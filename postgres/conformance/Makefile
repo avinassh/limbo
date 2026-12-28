@@ -46,12 +46,17 @@ TURSOPG := $(TARGET_ROOT)/$(TARGET_DIR)/tursopg
 PGDUMP_FUZZER := $(TARGET_ROOT)/$(FUZZER_TARGET_DIR)/pg-dump-fuzzer
 PGDUMP_PROFILE ?= compatible
 FUZZ_ARGS ?= --cases 100
+# Cargo features for tursopg and the runner besides the defaults, such as
+# pg_parser, which parses with turso-pg-parser in place of pg_query
+# (postgres/parser/PG_PARSER_PORT.md): make run FEATURES=pg_parser
+FEATURES ?=
+CARGO_FEATURES := $(if $(FEATURES),--features $(FEATURES))
 # `cargo run` finds the runner that it built, also when a setting such as
 # CARGO_BUILD_TARGET changes the path. See PREBUILT below.
 ifdef PREBUILT
     SQLTEST := $(TARGET_ROOT)/$(RUNNER_TARGET_DIR)/sqltest-pg
 else
-    SQLTEST := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest-pg $(RUNNER_PROFILE)
+    SQLTEST := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest-pg $(RUNNER_PROFILE) $(CARGO_FEATURES)
 endif
 
 # Test corpora (relative to this directory)
@@ -79,18 +84,18 @@ else
 # on different features of it. One command cannot build two profiles.
 ifeq ($(RUNNER_PROFILE),$(CARGO_PROFILE))
 build:
-	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg --package sqltest-pg
+	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg --package sqltest-pg $(CARGO_FEATURES)
 else
 build: build-tursopg build-runner
 endif
 
 # Build the tursopg server binary
 build-tursopg:
-	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg
+	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg $(CARGO_FEATURES)
 
 # Build the sqltest runner
 build-runner:
-	cd $(ROOT_DIR) && cargo build $(RUNNER_PROFILE) --package sqltest-pg
+	cd $(ROOT_DIR) && cargo build $(RUNNER_PROFILE) --package sqltest-pg $(CARGO_FEATURES)
 endif
 
 # Check syntax of all test files

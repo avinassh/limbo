@@ -40,6 +40,10 @@ turso_sqlite = { workspace = true }
 turso_ast = { workspace = true }
 getrandom = { workspace = true }
 
+[features]
+# Parse with turso-pg-parser. See the feature with the same name in turso_pg_parser.
+pg_parser = ["turso_pg_parser/pg_parser"]
+
 [dev-dependencies]
 turso_pg_client = { workspace = true }
 turso_core = { workspace = true, features = ["allocation_metric", "io_memory_yield", "test_helper"] }
