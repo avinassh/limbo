@@ -1,26 +1,28 @@
 //! Port of the `WITH RECURSIVE` checks of `parse_cte.c`: `makeDependencyGraph` and
-//! `checkWellFormedRecursion`. The walkers read the parse tree as JSON, because pg_query
-//! cannot list the children of an arbitrary node. A test checks that the fields they read by
-//! name are in pg_query's structs.
+//! `checkWellFormedRecursion`. The walkers read every field of the parse tree that holds
+//! nodes. pg_query's version read the tree as JSON, whose fields come in the order of their
+//! names, and the order decides the error of a query with two faults. So the walk keeps that
+//! order, and a test checks it against pg_ast's list of the fields of each node type.
 
 use std::collections::BTreeSet;
 
-use crate::pg_query;
-use pg_query::protobuf::{CommonTableExpr, JoinType, SetOperation};
-use serde_json::Value;
+use pg_ast::view::{ListRef, NodeRef, View};
+use pg_ast::walk::Child;
+use pg_ast::{CommonTableExpr, JoinType, RangeVar, SelectStmt, SetOperation, WithClause};
 
 use crate::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_RECURSION};
 use crate::ParseError;
 
 /// Checks the queries of a `WITH RECURSIVE`, as PostgreSQL does before it analyzes them.
 /// Returns for each query whether it reads itself.
-pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool>, ParseError> {
-    let names: Vec<&str> = ctes.iter().map(|cte| cte.ctename.as_str()).collect();
-    let queries: Vec<Value> = ctes
+pub(crate) fn check_recursive_with(
+    ctes: &[View<'_, CommonTableExpr>],
+) -> Result<Vec<bool>, ParseError> {
+    let names: Vec<&str> = ctes
         .iter()
-        .map(|cte| serde_json::to_value(&cte.ctequery))
-        .collect::<Result<_, _>>()
-        .map_err(|error| ParseError::internal_error(error.to_string()))?;
+        .map(|cte| cte.ctename().unwrap_or_default())
+        .collect();
+    let queries: Vec<Option<NodeRef<'_>>> = ctes.iter().map(|cte| cte.ctequery()).collect();
 
     // Port of makeDependencyGraph.
     let mut depends_on = Vec::with_capacity(ctes.len());
@@ -33,7 +35,7 @@ pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool
             depends_on: BTreeSet::new(),
             recursive: false,
         };
-        walk_children(query, &mut |tag, node| walker.node(tag, node))?;
+        walk_children(*query, &mut |node| walker.node(node))?;
         depends_on.push(walker.depends_on);
         recursive.push(walker.recursive);
     }
@@ -55,8 +57,8 @@ pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool
 
     for &item in &order {
         if recursive[item] {
-            check_well_formed_recursion(names[item], &queries[item])?;
-        } else if inner_recursive_with_names(&queries[item], names[item]) {
+            check_well_formed_recursion(names[item], queries[item])?;
+        } else if inner_recursive_with_names(queries[item], names[item]) {
             // FIXME(pg-with-scope): PostgreSQL lets a query of WITH RECURSIVE see later queries.
             // Core sees only earlier ones. A scope that the dialect gives replaces this.
             return Err(ParseError::not_supported(format!(
@@ -68,19 +70,27 @@ pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool
     Ok(recursive)
 }
 
-/// Whether a WITH RECURSIVE in `value` gives the name `name` to a query.
-fn inner_recursive_with_names(value: &Value, name: &str) -> bool {
-    match value {
-        Value::Array(items) => items
-            .iter()
-            .any(|item| inner_recursive_with_names(item, name)),
-        Value::Object(fields) => fields.iter().any(|(field, value)| {
-            field == "with_clause"
-                && value["recursive"] == true
-                && inner_ctes(value).iter().any(|(inner, _)| *inner == name)
-                || inner_recursive_with_names(value, name)
-        }),
-        _ => false,
+/// Whether a WITH RECURSIVE in `query` gives the name `name` to a query.
+fn inner_recursive_with_names(query: Option<NodeRef<'_>>, name: &str) -> bool {
+    query
+        .into_iter()
+        .flat_map(NodeRef::descendants)
+        .any(|node| {
+            with_clause(node).is_some_and(|with| {
+                with.recursive() && inner_ctes(with).iter().any(|(inner, _)| *inner == name)
+            })
+        })
+}
+
+/// The WITH clause of `node`. Only SELECT, INSERT, UPDATE, DELETE and MERGE have one.
+fn with_clause(node: NodeRef<'_>) -> Option<View<'_, WithClause>> {
+    match node {
+        NodeRef::SelectStmt(statement) => statement.with_clause(),
+        NodeRef::InsertStmt(statement) => statement.with_clause(),
+        NodeRef::UpdateStmt(statement) => statement.with_clause(),
+        NodeRef::DeleteStmt(statement) => statement.with_clause(),
+        NodeRef::MergeStmt(statement) => statement.with_clause(),
+        _ => None,
     }
 }
 
@@ -97,10 +107,10 @@ struct DependencyWalker<'a> {
 
 impl<'a> DependencyWalker<'a> {
     /// Port of `makeDependencyGraphWalker`.
-    fn node(&mut self, tag: &'a str, node: &'a Value) -> Result<(), ParseError> {
-        match tag {
-            "RangeVar" => {
-                let Some(name) = cte_reference(node, &self.inner_withs) else {
+    fn node(&mut self, node: NodeRef<'a>) -> Result<(), ParseError> {
+        match node {
+            NodeRef::RangeVar(table) => {
+                let Some(name) = cte_reference(table, &self.inner_withs) else {
                     return Ok(());
                 };
                 match self.names.iter().position(|cte| *cte == name) {
@@ -112,34 +122,35 @@ impl<'a> DependencyWalker<'a> {
                 }
                 Ok(())
             }
-            "SelectStmt" | "InsertStmt" | "UpdateStmt" | "DeleteStmt" | "MergeStmt"
-                if !node["with_clause"].is_null() =>
-            {
-                self.walk_inner_with(tag, node)
-            }
-            _ => walk_node_children(tag, node, &mut |tag, node| self.node(tag, node)),
+            _ => match with_clause(node) {
+                Some(with) => self.walk_inner_with(node, with),
+                None => walk_node_children(node, &mut |node| self.node(node)),
+            },
         }
     }
 
     /// Port of `WalkInnerWith`.
-    fn walk_inner_with(&mut self, tag: &'a str, statement: &'a Value) -> Result<(), ParseError> {
-        let with = &statement["with_clause"];
+    fn walk_inner_with(
+        &mut self,
+        statement: NodeRef<'a>,
+        with: View<'a, WithClause>,
+    ) -> Result<(), ParseError> {
         let ctes = inner_ctes(with);
         let level = self.inner_withs.len();
-        if with["recursive"] == true {
+        if with.recursive() {
             self.inner_withs
                 .push(ctes.iter().map(|(name, _)| *name).collect());
             for &(_, query) in &ctes {
-                walk_children(query, &mut |tag, node| self.node(tag, node))?;
+                walk_children(query, &mut |node| self.node(node))?;
             }
         } else {
             self.inner_withs.push(Vec::new());
             for &(name, query) in &ctes {
-                walk_children(query, &mut |tag, node| self.node(tag, node))?;
+                walk_children(query, &mut |node| self.node(node))?;
                 self.inner_withs[level].push(name);
             }
         }
-        walk_node_children(tag, statement, &mut |tag, node| self.node(tag, node))?;
+        walk_node_children(statement, &mut |node| self.node(node))?;
         self.inner_withs.pop();
         Ok(())
     }
@@ -157,14 +168,14 @@ enum RecursionContext {
 }
 
 /// Port of `checkWellFormedRecursion` for a query `name` that reads itself.
-fn check_well_formed_recursion(name: &str, query: &Value) -> Result<(), ParseError> {
+fn check_well_formed_recursion(name: &str, query: Option<NodeRef<'_>>) -> Result<(), ParseError> {
     let invalid = |message: String| ParseError::sqlstate(ERRCODE_INVALID_RECURSION, message);
-    let Some(("SelectStmt", statement)) = tagged_node(&query["node"]) else {
+    let Some(NodeRef::SelectStmt(statement)) = query else {
         return Err(invalid(format!(
             "recursive query \"{name}\" must not contain data-modifying statements"
         )));
     };
-    if statement["op"] != SetOperation::SetopUnion as i32 {
+    if statement.op() != SetOperation::SetopUnion {
         return Err(invalid(format!(
             "recursive query \"{name}\" does not have the form non-recursive-term UNION [ALL] recursive-term"
         )));
@@ -177,19 +188,18 @@ fn check_well_formed_recursion(name: &str, query: &Value) -> Result<(), ParseErr
     };
     // PostgreSQL checks the WITH clause before the UNION terms, so a reference in it gets
     // this error.
-    let with = &statement["with_clause"];
-    if !with.is_null() {
+    if let Some(with) = statement.with_clause() {
         let mut walker = walker(RecursionContext::Sublink);
-        walk_children(&with["ctes"], &mut |tag, node| walker.node(tag, node))?;
+        walk_children(with.ctes(), &mut |node| walker.node(node))?;
     }
     // LIMIT ALL, LIMIT NULL and OFFSET NULL count too: the parse tree has a NULL constant.
-    let clause = if !is_empty(&statement["sort_clause"]) {
+    let clause = if !statement.sort_clause().is_empty() {
         Some("ORDER BY")
-    } else if !statement["limit_offset"].is_null() {
+    } else if statement.limit_offset().is_some() {
         Some("OFFSET")
-    } else if !statement["limit_count"].is_null() {
+    } else if statement.limit_count().is_some() {
         Some("LIMIT")
-    } else if !is_empty(&statement["locking_clause"]) {
+    } else if !statement.locking_clause().is_empty() {
         Some("FOR UPDATE/SHARE")
     } else {
         None
@@ -200,9 +210,9 @@ fn check_well_formed_recursion(name: &str, query: &Value) -> Result<(), ParseErr
             format!("{clause} in a recursive query is not implemented"),
         ));
     }
-    walker(RecursionContext::NonRecursiveTerm).select_arm(&statement["larg"])?;
+    walker(RecursionContext::NonRecursiveTerm).select_arm(statement.larg())?;
     let mut recursive_term = walker(RecursionContext::Ok);
-    recursive_term.select_arm(&statement["rarg"])?;
+    recursive_term.select_arm(statement.rarg())?;
     if recursive_term.self_references != 1 {
         // PostgreSQL raises this error for a reference in the WITH clause of a data-modifying
         // statement.
@@ -222,58 +232,62 @@ struct WellFormedWalker<'a> {
 
 impl<'a> WellFormedWalker<'a> {
     /// Port of `checkWellFormedRecursionWalker`.
-    fn node(&mut self, tag: &'a str, node: &'a Value) -> Result<(), ParseError> {
+    fn node(&mut self, node: NodeRef<'a>) -> Result<(), ParseError> {
         let save_context = self.context;
-        match tag {
-            "RangeVar" => self.range_var(node),
-            "SelectStmt" => self.select(node),
-            "JoinExpr" => {
+        match node {
+            NodeRef::RangeVar(table) => self.range_var(table),
+            NodeRef::SelectStmt(statement) => self.select(statement),
+            NodeRef::JoinExpr(join) => {
                 let outer = |walker: &mut Self| {
                     if save_context == RecursionContext::Ok {
                         walker.context = RecursionContext::OuterJoin;
                     }
                 };
-                let join_type = node["jointype"].as_i64();
-                let is = |join: JoinType| join_type == Some(join as i64);
-                if is(JoinType::JoinInner) {
-                    self.walk(&node["larg"])?;
-                    self.walk(&node["rarg"])?;
-                } else if is(JoinType::JoinLeft) {
-                    self.walk(&node["larg"])?;
-                    outer(self);
-                    self.walk(&node["rarg"])?;
-                } else if is(JoinType::JoinFull) {
-                    outer(self);
-                    self.walk(&node["larg"])?;
-                    self.walk(&node["rarg"])?;
-                } else if is(JoinType::JoinRight) {
-                    outer(self);
-                    self.walk(&node["larg"])?;
-                    self.context = save_context;
-                    self.walk(&node["rarg"])?;
-                } else {
-                    return Err(ParseError::internal_error(format!(
-                        "unrecognized join type: {join_type:?}"
-                    )));
+                match join.jointype() {
+                    JoinType::JoinInner => {
+                        self.walk(join.larg())?;
+                        self.walk(join.rarg())?;
+                    }
+                    JoinType::JoinLeft => {
+                        self.walk(join.larg())?;
+                        outer(self);
+                        self.walk(join.rarg())?;
+                    }
+                    JoinType::JoinFull => {
+                        outer(self);
+                        self.walk(join.larg())?;
+                        self.walk(join.rarg())?;
+                    }
+                    JoinType::JoinRight => {
+                        outer(self);
+                        self.walk(join.larg())?;
+                        self.context = save_context;
+                        self.walk(join.rarg())?;
+                    }
+                    join_type => {
+                        return Err(ParseError::internal_error(format!(
+                            "unrecognized join type: {join_type:?}"
+                        )));
+                    }
                 }
                 self.context = save_context;
-                self.walk(&node["quals"])
+                self.walk(join.quals())
             }
-            "SubLink" => {
+            NodeRef::SubLink(sublink) => {
                 self.context = RecursionContext::Sublink;
-                self.walk(&node["subselect"])?;
+                self.walk(sublink.subselect())?;
                 self.context = save_context;
-                self.walk(&node["testexpr"])
+                self.walk(sublink.testexpr())
             }
-            _ => walk_node_children(tag, node, &mut |tag, node| self.node(tag, node)),
+            _ => walk_node_children(node, &mut |node| self.node(node)),
         }
     }
 
-    fn walk(&mut self, value: &'a Value) -> Result<(), ParseError> {
-        walk_children(value, &mut |tag, node| self.node(tag, node))
+    fn walk(&mut self, field: impl NodeField<'a>) -> Result<(), ParseError> {
+        walk_children(field, &mut |node| self.node(node))
     }
 
-    fn range_var(&mut self, table: &'a Value) -> Result<(), ParseError> {
+    fn range_var(&mut self, table: View<'a, RangeVar>) -> Result<(), ParseError> {
         if cte_reference(table, &self.inner_withs) != Some(self.name) {
             return Ok(());
         }
@@ -304,22 +318,21 @@ impl<'a> WellFormedWalker<'a> {
     }
 
     /// A SelectStmt that is the `larg` or `rarg` of a set operation, or nothing.
-    fn select_arm(&mut self, statement: &'a Value) -> Result<(), ParseError> {
-        if statement.is_null() {
+    fn select_arm(&mut self, statement: Option<View<'a, SelectStmt>>) -> Result<(), ParseError> {
+        let Some(statement) = statement else {
             return Ok(());
-        }
+        };
         self.select(statement)
     }
 
     /// The SelectStmt case of `checkWellFormedRecursionWalker`.
-    fn select(&mut self, statement: &'a Value) -> Result<(), ParseError> {
-        let with = &statement["with_clause"];
-        if with.is_null() {
+    fn select(&mut self, statement: View<'a, SelectStmt>) -> Result<(), ParseError> {
+        let Some(with) = statement.with_clause() else {
             return self.select_statement(statement);
-        }
+        };
         let ctes = inner_ctes(with);
         let level = self.inner_withs.len();
-        if with["recursive"] == true {
+        if with.recursive() {
             self.inner_withs
                 .push(ctes.iter().map(|(name, _)| *name).collect());
             for &(_, query) in &ctes {
@@ -338,18 +351,16 @@ impl<'a> WellFormedWalker<'a> {
     }
 
     /// Port of `checkWellFormedSelectStmt`.
-    fn select_statement(&mut self, statement: &'a Value) -> Result<(), ParseError> {
+    fn select_statement(&mut self, statement: View<'a, SelectStmt>) -> Result<(), ParseError> {
         let save_context = self.context;
-        let operation = statement["op"].as_i64();
-        let is = |candidate: SetOperation| operation == Some(candidate as i64);
-        let is_intersect = is(SetOperation::SetopIntersect);
-        if save_context != RecursionContext::Ok || !(is_intersect || is(SetOperation::SetopExcept))
+        let operation = statement.op();
+        let is_intersect = operation == SetOperation::SetopIntersect;
+        if save_context != RecursionContext::Ok
+            || !(is_intersect || operation == SetOperation::SetopExcept)
         {
-            return walk_node_children("SelectStmt", statement, &mut |tag, node| {
-                self.node(tag, node)
-            });
+            return walk_node_children(NodeRef::SelectStmt(statement), &mut |node| self.node(node));
         }
-        let all = statement["all"] == true;
+        let all = statement.all();
         if all {
             self.context = if is_intersect {
                 RecursionContext::Intersect
@@ -357,231 +368,325 @@ impl<'a> WellFormedWalker<'a> {
                 RecursionContext::Except
             };
         }
-        self.select_arm(&statement["larg"])?;
+        self.select_arm(statement.larg())?;
         if !is_intersect {
             self.context = RecursionContext::Except;
         }
-        self.select_arm(&statement["rarg"])?;
+        self.select_arm(statement.rarg())?;
         self.context = save_context;
-        for clause in [
-            "sort_clause",
-            "limit_offset",
-            "limit_count",
-            "locking_clause",
-        ] {
-            self.walk(&statement[clause])?;
-        }
+        self.walk(statement.sort_clause())?;
+        self.walk(statement.limit_offset())?;
+        self.walk(statement.limit_count())?;
+        self.walk(statement.locking_clause())?;
         Ok(())
     }
 }
 
 /// The table name when it can name a CTE being checked: unqualified, and no WITH of
 /// `inner_withs` reuses it.
-fn cte_reference<'a>(table: &'a Value, inner_withs: &[Vec<&'a str>]) -> Option<&'a str> {
-    if table["schemaname"] != "" {
+fn cte_reference<'a>(table: View<'a, RangeVar>, inner_withs: &[Vec<&'a str>]) -> Option<&'a str> {
+    if !table.schemaname().unwrap_or_default().is_empty() {
         return None;
     }
-    let name = table["relname"].as_str()?;
+    let name = table.relname().unwrap_or_default();
     let captured = inner_withs.iter().flatten().any(|inner| *inner == name);
     (!captured).then_some(name)
 }
 
 /// The name and query of each CTE of `with`.
-fn inner_ctes(with: &Value) -> Vec<(&str, &Value)> {
-    with["ctes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|cte| {
-            let cte = &cte["node"]["CommonTableExpr"];
-            Some((cte["ctename"].as_str()?, &cte["ctequery"]))
+fn inner_ctes(with: View<'_, WithClause>) -> Vec<(&str, Option<NodeRef<'_>>)> {
+    with.ctes()
+        .iter()
+        .filter_map(|cte| match cte {
+            Some(NodeRef::CommonTableExpr(cte)) => {
+                Some((cte.ctename().unwrap_or_default(), cte.ctequery()))
+            }
+            _ => None,
         })
         .collect()
 }
 
-/// Calls `visit` with the type and fields of each top-level node in `value`, a node, a
-/// list of nodes, or the fields of a non-node struct.
-fn walk_children<'a>(
-    value: &'a Value,
-    visit: &mut impl FnMut(&'a str, &'a Value) -> Result<(), ParseError>,
-) -> Result<(), ParseError> {
-    match value {
-        Value::Array(items) => items.iter().try_for_each(|item| walk_children(item, visit)),
-        Value::Object(_) => match tagged_node(value) {
-            Some((tag, node)) => visit(tag, node),
-            None => walk_node_children("", value, visit),
-        },
-        _ => Ok(()),
-    }
-}
-
-/// The fields of a serialized `SelectStmt` that hold expressions and clauses, in PostgreSQL's
-/// walk order, which decides the error of a query with two faults. The other fields are
-/// `with_clause`, the set operation (`op`, `all`) and its terms (`larg`, `rarg`), and the
-/// flags `group_distinct` and `limit_option`.
-const SELECT_STMT_CHILDREN: [&str; 13] = [
-    "distinct_clause",
-    "into_clause",
-    "target_list",
-    "from_clause",
-    "where_clause",
-    "group_clause",
-    "having_clause",
-    "window_clause",
-    "values_lists",
-    "sort_clause",
-    "limit_offset",
-    "limit_count",
-    "locking_clause",
-];
-
-/// Port of `raw_expression_tree_walker`, except that it skips WITH clauses: the walkers
-/// read them themselves.
-fn walk_node_children<'a>(
-    tag: &str,
-    node: &'a Value,
-    visit: &mut impl FnMut(&'a str, &'a Value) -> Result<(), ParseError>,
-) -> Result<(), ParseError> {
-    let Some(fields) = node.as_object() else {
-        return Ok(());
-    };
-    if tag == "SelectStmt" {
-        for field in SELECT_STMT_CHILDREN {
-            walk_children(&node[field], visit)?;
-        }
-        // The terms of a set operation are SelectStmt structs, not nodes.
-        for term in [&node["larg"], &node["rarg"]] {
-            if !term.is_null() {
-                visit("SelectStmt", term)?;
+/// Writes [`walk_node_children`] for the node types that it lists, with the fields of each
+/// in the order that the walk reads them. For the tests it also writes `WALK_ORDER`, the
+/// same lists as names.
+macro_rules! walk_order {
+    ($($tag:ident: [$($field:ident),* $(,)?],)*) => {
+        /// Port of `raw_expression_tree_walker`, except that it skips WITH clauses: the
+        /// walkers read them themselves. It calls `visit` with each child of `node`.
+        ///
+        /// pg_query's version walked the JSON of a node, whose fields come in the order of
+        /// their names, and SelectStmt in PostgreSQL's order. So it reads the fields of a type
+        /// that it lists in the order of the list, and those of any other type in C's order,
+        /// which for those types is the order of their names. The test
+        /// `walk_reads_the_fields_in_the_order_of_their_names` checks this.
+        fn walk_node_children<'a>(
+            node: NodeRef<'a>,
+            visit: &mut impl FnMut(NodeRef<'a>) -> Result<(), ParseError>,
+        ) -> Result<(), ParseError> {
+            match node {
+                $(NodeRef::$tag(node) => {
+                    $(walk_children(node.$field(), visit)?;)*
+                    Ok(())
+                })*
+                _ => walk_in_field_order(node, visit),
             }
         }
-        return Ok(());
-    }
-    for (name, field) in fields {
-        match name.as_str() {
-            "with_clause" => {}
-            // The target table of a data-modifying statement and of an INTO
-            // clause is a RangeVar struct, not a node.
-            "relation" | "rel" if field.get("relname").is_some() => visit("RangeVar", field)?,
-            _ => walk_children(field, visit)?,
-        }
-    }
-    Ok(())
+
+        /// The node types that [`walk_node_children`] lists, with their fields in walk order.
+        #[cfg(test)]
+        const WALK_ORDER: &[(pg_ast::NodeTag, &[&str])] =
+            &[$((pg_ast::NodeTag::$tag, &[$(stringify!($field)),*])),*];
+    };
 }
 
-/// The type and fields of the node `value`. None when it is not a node.
-fn tagged_node(value: &Value) -> Option<(&str, &Value)> {
-    let mut fields = value.as_object()?.iter();
-    let (tag, node) = fields.next()?;
-    let is_node = fields.next().is_none() && tag.starts_with(|c: char| c.is_ascii_uppercase());
-    is_node.then_some((tag.as_str(), node))
+walk_order! {
+    // The fields of a SelectStmt that hold expressions and clauses, in PostgreSQL's walk
+    // order, which decides the error of a query with two faults, then the terms of a set
+    // operation (`larg`, `rarg`). The other fields are `with_clause`, the set operation
+    // (`op`, `all`), and the flags `group_distinct` and `limit_option`.
+    SelectStmt: [
+        distinct_clause,
+        into_clause,
+        target_list,
+        from_clause,
+        where_clause,
+        group_clause,
+        having_clause,
+        window_clause,
+        values_lists,
+        sort_clause,
+        limit_offset,
+        limit_count,
+        locking_clause,
+        larg,
+        rarg,
+    ],
+    // The other types whose fields in C come in an order other than the order of their names
+    // and that a query can hold. A data-modifying statement has no `with_clause` here.
+    AExpr: [lexpr, name, rexpr],
+    ColumnDef: [
+        coll_clause,
+        constraints,
+        cooked_default,
+        fdwoptions,
+        identity_sequence,
+        raw_default,
+        type_name,
+    ],
+    CommonTableExpr: [
+        aliascolnames,
+        ctecolcollations,
+        ctecolnames,
+        ctecoltypes,
+        ctecoltypmods,
+        ctequery,
+        cycle_clause,
+        search_clause,
+    ],
+    CtecycleClause: [cycle_col_list, cycle_mark_default, cycle_mark_value],
+    DeleteStmt: [relation, returning_clause, using_clause, where_clause],
+    FuncCall: [agg_filter, agg_order, args, funcname, over],
+    GroupingFunc: [args, cols, refs],
+    IndexElem: [collation, expr, opclass, opclassopts],
+    InsertStmt: [cols, on_conflict_clause, relation, returning_clause, select_stmt],
+    IntoClause: [col_names, options, rel, view_query],
+    JoinExpr: [alias, join_using_alias, larg, quals, rarg, using_clause],
+    JsonAggConstructor: [agg_filter, agg_order, output, over],
+    JsonArrayAgg: [arg, constructor],
+    JsonArrayQueryConstructor: [format, output, query],
+    JsonFuncExpr: [context_item, on_empty, on_error, output, passing, pathspec],
+    JsonObjectAgg: [arg, constructor],
+    JsonOutput: [returning, type_name],
+    JsonTable: [alias, columns, context_item, on_error, passing, pathspec],
+    JsonTableColumn: [columns, format, on_empty, on_error, pathspec, type_name],
+    JsonValueExpr: [format, formatted_expr, raw_expr],
+    MergeStmt: [
+        join_condition,
+        merge_when_clauses,
+        relation,
+        returning_clause,
+        source_relation,
+    ],
+    RangeFunction: [alias, coldeflist, functions],
+    RangeSubselect: [alias, subquery],
+    RangeTableFunc: [alias, columns, docexpr, namespaces, rowexpr],
+    RangeTableFuncCol: [coldefexpr, colexpr, type_name],
+    RangeTableSample: [args, method, relation, repeatable],
+    ReturningClause: [exprs, options],
+    SubLink: [oper_name, subselect, testexpr],
+    TypeName: [array_bounds, names, typmods],
+    UpdateStmt: [from_clause, relation, returning_clause, target_list, where_clause],
+    WindowDef: [end_offset, order_clause, partition_clause, start_offset],
+    XmlExpr: [arg_names, args, named_args],
 }
 
-fn is_empty(list: &Value) -> bool {
-    list.as_array().is_none_or(|list| list.is_empty())
+/// Calls `visit` with each node in `field`: a node, a list of nodes, or nothing.
+fn walk_children<'a>(
+    field: impl NodeField<'a>,
+    visit: &mut impl FnMut(NodeRef<'a>) -> Result<(), ParseError>,
+) -> Result<(), ParseError> {
+    field.nodes().try_for_each(visit)
+}
+
+/// A field that holds nodes: a `Node *` field, a field that points to a node of one type, or
+/// a list.
+trait NodeField<'a> {
+    /// The nodes of the field, in order. A NULL is no node.
+    fn nodes(self) -> impl Iterator<Item = NodeRef<'a>>;
+}
+
+impl<'a> NodeField<'a> for Option<NodeRef<'a>> {
+    fn nodes(self) -> impl Iterator<Item = NodeRef<'a>> {
+        self.into_iter()
+    }
+}
+
+impl<'a, T> NodeField<'a> for Option<View<'a, T>>
+where
+    NodeRef<'a>: From<View<'a, T>>,
+{
+    fn nodes(self) -> impl Iterator<Item = NodeRef<'a>> {
+        self.into_iter().map(NodeRef::from)
+    }
+}
+
+impl<'a> NodeField<'a> for ListRef<'a> {
+    fn nodes(self) -> impl Iterator<Item = NodeRef<'a>> {
+        self.into_iter().flatten()
+    }
+}
+
+/// Calls `visit` with each child of `node`, in the order of the fields in C.
+fn walk_in_field_order<'a>(
+    node: NodeRef<'a>,
+    visit: &mut impl FnMut(NodeRef<'a>) -> Result<(), ParseError>,
+) -> Result<(), ParseError> {
+    let ast = node.ast();
+    let mut children = Vec::new();
+    pg_ast::walk::for_each_child(ast, node.id(), &mut |child| match child {
+        Child::Node(id) => children.push(Some(id)),
+        Child::List(list) => children.extend_from_slice(ast.lists().items(list)),
+    });
+    children
+        .into_iter()
+        .flatten()
+        .filter_map(|id| ast.view(id))
+        .try_for_each(visit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pg_query::protobuf::{
-        node, DeleteStmt, InsertStmt, IntoClause, JoinExpr, MergeStmt, Node, RangeVar, SelectStmt,
-        SubLink, UpdateStmt, WithClause,
-    };
+    use pg_ast::meta::{FieldKind, NodeMeta};
+    use pg_ast::{NodeTag, NODES};
 
-    fn field_names(value: Result<Value, serde_json::Error>) -> BTreeSet<String> {
-        value
-            .expect("a parse tree serializes")
-            .as_object()
-            .expect("a struct serializes as an object")
-            .keys()
-            .cloned()
+    /// The data-modifying statements and SELECT: the node types that have a WITH clause.
+    const STATEMENTS_WITH_WITH: [NodeTag; 5] = [
+        NodeTag::SelectStmt,
+        NodeTag::InsertStmt,
+        NodeTag::UpdateStmt,
+        NodeTag::DeleteStmt,
+        NodeTag::MergeStmt,
+    ];
+
+    /// The node types other than statements that a query cannot hold, because only a
+    /// statement other than SELECT, INSERT, UPDATE, DELETE and MERGE holds them, or only the
+    /// analyzed tree.
+    const NOT_IN_A_QUERY: [&str; 9] = [
+        "AlterTableCmd",
+        "Constraint",
+        "CreateOpClassItem",
+        "ObjectWithArgs",
+        "OnConflictExpr",
+        "PartitionCmd",
+        "PartitionElem",
+        "PublicationTable",
+        "Query",
+    ];
+
+    fn field_names(node: &NodeMeta) -> BTreeSet<&'static str> {
+        node.fields.iter().map(|field| field.rust_name).collect()
+    }
+
+    /// The fields of `node` that hold nodes, in C order.
+    fn children(node: &NodeMeta) -> Vec<&'static str> {
+        node.fields
+            .iter()
+            .filter(|field| {
+                matches!(
+                    field.kind,
+                    FieldKind::Node | FieldKind::NodeOf(_) | FieldKind::List
+                )
+            })
+            .map(|field| field.rust_name)
             .collect()
     }
 
-    fn assert_fields(value: Result<Value, serde_json::Error>, fields: &[&str]) {
-        let names = field_names(value);
-        for field in fields {
-            assert!(names.contains(*field), "no field {field} in {names:?}");
+    fn walk_order(tag: NodeTag) -> Option<&'static [&'static str]> {
+        WALK_ORDER
+            .iter()
+            .find(|(listed, _)| *listed == tag)
+            .map(|(_, fields)| *fields)
+    }
+
+    /// The walkers read the fields of SelectStmt, WithClause, CommonTableExpr, RangeVar,
+    /// JoinExpr and SubLink by name, through pg_ast's views, so a field that a new version
+    /// renames does not compile. A new field of SelectStmt must get a place in the walk
+    /// order.
+    #[test]
+    fn walkers_read_fields_that_the_parse_tree_has() {
+        let mut select_fields = field_names(NodeTag::SelectStmt.meta());
+        for field in ["with_clause", "op", "all", "group_distinct", "limit_option"] {
+            assert!(select_fields.remove(field), "no field {field}");
+        }
+        let select_order = walk_order(NodeTag::SelectStmt).expect("SelectStmt has a walk order");
+        assert_eq!(select_fields, select_order.iter().copied().collect());
+        assert_eq!(select_order[select_order.len() - 2..], ["larg", "rarg"]);
+        for tag in STATEMENTS_WITH_WITH {
+            assert!(
+                field_names(tag.meta()).contains("with_clause"),
+                "no WITH clause in {tag:?}"
+            );
         }
     }
 
-    /// The walkers read the parse tree by the names that serde gives to the fields of
-    /// pg_query's structs. A name that a new pg_query changes fails here.
+    /// The JSON of pg_query's trees lists the fields of a node in the order of their names,
+    /// and pg_query's field names are pg_ast's. The walk reads them in that order: in the
+    /// order of `WALK_ORDER` for the types that it lists, and in C order for the others.
     #[test]
-    fn walkers_read_fields_that_the_parse_tree_has() {
-        let mut select_children = field_names(serde_json::to_value(SelectStmt::default()));
-        for field in [
-            "with_clause",
-            "op",
-            "all",
-            "larg",
-            "rarg",
-            "group_distinct",
-            "limit_option",
-        ] {
-            assert!(select_children.remove(field), "no field {field}");
+    fn walk_reads_the_fields_in_the_order_of_their_names() {
+        for &(tag, fields) in WALK_ORDER {
+            let mut expected = children(tag.meta());
+            if STATEMENTS_WITH_WITH.contains(&tag) {
+                expected.retain(|field| *field != "with_clause");
+            }
+            if tag == NodeTag::SelectStmt {
+                // walkers_read_fields_that_the_parse_tree_has checks its fields.
+                continue;
+            }
+            expected.sort_unstable();
+            assert_eq!(fields, expected, "the walk order of {tag:?}");
         }
-        // A new field of SelectStmt must get a place in the walk order.
-        assert_eq!(
-            select_children,
-            SELECT_STMT_CHILDREN.map(String::from).into()
-        );
-        assert_fields(
-            serde_json::to_value(WithClause::default()),
-            &["ctes", "recursive"],
-        );
-        assert_fields(
-            serde_json::to_value(CommonTableExpr::default()),
-            &["ctename", "ctequery"],
-        );
-        assert_fields(
-            serde_json::to_value(InsertStmt::default()),
-            &["with_clause", "relation"],
-        );
-        assert_fields(
-            serde_json::to_value(UpdateStmt::default()),
-            &["with_clause", "relation"],
-        );
-        assert_fields(
-            serde_json::to_value(DeleteStmt::default()),
-            &["with_clause", "relation"],
-        );
-        assert_fields(
-            serde_json::to_value(MergeStmt::default()),
-            &["with_clause", "relation"],
-        );
-        assert_fields(serde_json::to_value(IntoClause::default()), &["rel"]);
-        assert_fields(
-            serde_json::to_value(RangeVar::default()),
-            &["schemaname", "relname"],
-        );
-        assert_fields(
-            serde_json::to_value(JoinExpr::default()),
-            &["jointype", "larg", "rarg", "quals"],
-        );
-        assert_fields(
-            serde_json::to_value(SubLink::default()),
-            &["subselect", "testexpr"],
-        );
-
-        // A node serializes as {"node": {"<type>": {..}}}.
-        let tag = |node: node::Node| {
-            let value = serde_json::to_value(Node { node: Some(node) }).expect("a node serializes");
-            let (tag, _) = tagged_node(&value["node"]).expect("a node has one tag");
-            tag.to_string()
-        };
-        assert_eq!(tag(node::Node::RangeVar(RangeVar::default())), "RangeVar");
-        assert_eq!(tag(node::Node::SelectStmt(Box::default())), "SelectStmt");
-        assert_eq!(tag(node::Node::InsertStmt(Box::default())), "InsertStmt");
-        assert_eq!(tag(node::Node::UpdateStmt(Box::default())), "UpdateStmt");
-        assert_eq!(tag(node::Node::DeleteStmt(Box::default())), "DeleteStmt");
-        assert_eq!(tag(node::Node::MergeStmt(Box::default())), "MergeStmt");
-        assert_eq!(tag(node::Node::JoinExpr(Box::default())), "JoinExpr");
-        assert_eq!(tag(node::Node::SubLink(Box::default())), "SubLink");
-        assert_eq!(
-            tag(node::Node::CommonTableExpr(Box::default())),
-            "CommonTableExpr"
-        );
+        for node in &NODES {
+            if walk_order(node.tag).is_some() {
+                continue;
+            }
+            let fields = children(node);
+            assert!(
+                !fields.contains(&"with_clause"),
+                "the walk does not skip the WITH clause of {}",
+                node.rust_name
+            );
+            let mut sorted = fields.clone();
+            sorted.sort_unstable();
+            let in_a_query =
+                !node.rust_name.ends_with("Stmt") && !NOT_IN_A_QUERY.contains(&node.rust_name);
+            assert!(
+                !in_a_query || fields == sorted,
+                "the walk reads the fields of {} in C order, not in the order of their names: \
+                 list it in walk_order!",
+                node.rust_name
+            );
+        }
     }
 }
