@@ -38,7 +38,8 @@ const DOT: TokenCode = b'.' as TokenCode;
 /// function calls, `NOT`s, `coalesce`s or arrays (depth 99; the deepest it
 /// takes, at 46 levels, is 97), on 16 nested scalar subqueries (depth 69)
 /// and on 24 nested `CASE`s (depth 77). PG_PARSER_PORT.md, "The depth
-/// limit", gives the stack that the translator needs for such trees.
+/// limit", shows that the deepest statement of each such form that this
+/// limit lets through runs on that stack.
 const MAX_TREE_DEPTH: usize = 100;
 
 /// A parsed SQL string: turso-pg-parser's tree, which owns its own copy
