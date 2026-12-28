@@ -2458,6 +2458,24 @@ fn test_stored_generated_column_emits_generated_constraint() {
     );
 }
 
+/// In a generation expression, a name alone that is no column is the row of the table of
+/// that name, as PostgreSQL reads it, so `(k).a` names column a. The translator lets the row
+/// through, and the frontend refuses it with 0A000. Another name is still no column.
+#[test]
+fn test_generation_expression_can_name_the_row_of_its_table() {
+    assert_translates("CREATE TABLE k (a int, b int GENERATED ALWAYS AS ((k).a + 1) STORED)");
+    let sql = "CREATE TABLE k (a int, b int GENERATED ALWAYS AS (z + 1) STORED)";
+    match PostgreSQLTranslator::new().translate_with_prereqs(&crate::parse(sql).unwrap()) {
+        Err(ParseError::Sqlstate {
+            sqlstate, message, ..
+        }) => {
+            assert_eq!(sqlstate, ERRCODE_UNDEFINED_COLUMN, "{sql}");
+            assert_eq!(message, "column \"z\" does not exist", "{sql}");
+        }
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
 #[test]
 fn test_identity_columns_emit_sequence_and_default() {
     let sql = "CREATE TABLE orders (id int GENERATED ALWAYS AS IDENTITY, name text)";

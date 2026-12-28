@@ -6620,6 +6620,12 @@ fn validate_column_reference(
         ));
     }
     if table.has_all_columns && !table.columns.contains(&name) {
+        // PostgreSQL's transformColumnRef reads a name alone as a column, and else as the row
+        // of the table of that name: `(k).a` names column a of table k. The frontend refuses a
+        // reference to the row with 0A000.
+        if qualifiers.is_empty() && name == table.table_name {
+            return Ok(());
+        }
         return Err(error(
             ERRCODE_UNDEFINED_COLUMN,
             format!("column \"{name}\" does not exist"),
