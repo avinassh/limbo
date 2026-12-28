@@ -2,11 +2,12 @@
 //! The grammar already turns SQL spellings into pg_type names (`integer` is `int4`).
 //! The typer looks up the name and checks its modifiers.
 
-use super::PostgreSQLTranslator;
+use super::{expression_node, PostgreSQLTranslator};
 use crate::errcodes::ERRCODE_SYNTAX_ERROR;
 use crate::names::extract_key_columns;
-use crate::pg_query;
 use crate::ParseError;
+use pg_ast::view::View;
+use pg_ast::TypeName;
 use turso_ast as ast;
 
 impl PostgreSQLTranslator {
@@ -14,19 +15,19 @@ impl PostgreSQLTranslator {
     /// `int[]`, `int[][]` and `int ARRAY[3]` are the same type in PostgreSQL.
     pub(crate) fn translate_type_name(
         &self,
-        type_name: &pg_query::protobuf::TypeName,
+        type_name: View<'_, TypeName>,
     ) -> Result<ast::Type, ParseError> {
-        if type_name.pct_type {
+        if type_name.pct_type() {
             // FIXME(pg-catalog): `table.column%TYPE` names a column's type (pg_attribute). The
             // AST has no node for it.
             return Err(ParseError::not_supported("%TYPE in a type name"));
         }
-        if type_name.setof {
+        if type_name.setof() {
             // FIXME(pg-setof): PostgreSQL accepts SETOF in a result type and ignores it in a
             // cast. `ast::Type` has no place for it. A flag in `ast::Type` replaces this refusal.
             return Err(ParseError::not_supported("SETOF in a type name"));
         }
-        let names = extract_key_columns(&type_name.names)?;
+        let names = extract_key_columns(type_name.names())?;
         // A qualified name names a type of that schema only.
         let (namespace, name) = match names.as_slice() {
             [name] => (None, name),
@@ -43,9 +44,12 @@ impl PostgreSQLTranslator {
             }
         };
         let mut modifiers = type_name
-            .typmods
+            .typmods()
             .iter()
-            .map(|modifier| self.translate_expr(modifier).map(Box::new))
+            .map(|modifier| {
+                self.translate_expr(expression_node(modifier)?)
+                    .map(Box::new)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let size = match modifiers.len() {
             0 => None,
@@ -61,7 +65,7 @@ impl PostgreSQLTranslator {
             namespace,
             name: name.clone(),
             size,
-            array_dimensions: u32::from(!type_name.array_bounds.is_empty()),
+            array_dimensions: u32::from(!type_name.array_bounds().is_empty()),
         })
     }
 }
