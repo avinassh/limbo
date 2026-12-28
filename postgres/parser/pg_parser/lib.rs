@@ -63,6 +63,12 @@ impl ParseResult {
     pub fn output(&self) -> &ParseOutput {
         &self.output
     }
+
+    /// The arena of the tree, to change: a parse function puts back the engine names
+    /// that the parse truncated.
+    pub(crate) fn ast_mut(&mut self) -> &mut Ast {
+        &mut self.output.ast
+    }
 }
 
 impl fmt::Debug for ParseResult {

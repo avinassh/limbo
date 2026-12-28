@@ -2,13 +2,13 @@
 //! `CREATE INDEX` statement, with core's names of the index and its table, such as
 //! `__turso_ns2200_t`.
 
-use crate::pg_query;
-use pg_query::protobuf::{IndexStmt, RangeVar, ScanToken};
-use pg_query::NodeEnum;
+use pg_ast::view::{ListRef, NodeRef, View};
+use pg_ast::{Ast, Id, IndexStmt, RangeVar};
+use pg_lexer::Token;
 
 use crate::policy_condition::for_each_node;
-use crate::stored_table::rename_it;
-use crate::translator::{bare_table_name, on_keyword_of_create_index};
+use crate::stored_table::{deparse_with_long_names, push_name, rename_it};
+use crate::translator::{bare_table_name, built, on_keyword_of_create_index};
 use crate::{name_at, names, parse, quote_identifier, ParseError, ParseResult};
 
 /// `sql`, one CREATE INDEX statement, with the index named `index` and the table named
@@ -30,23 +30,19 @@ pub fn name_stored_index(sql: &str, index: &str, table: &str) -> Result<String, 
 /// Parses the stored text of an index, without truncating core's names in it.
 pub fn parse_stored_index(sql: &str) -> Result<ParseResult, ParseError> {
     let mut parsed = parse(sql)?;
-    let name = index_name_token(sql, index_statement(&parsed, sql)?)?;
-    let Some(NodeEnum::IndexStmt(statement)) = parsed.protobuf.stmts[0]
-        .stmt
-        .as_mut()
-        .and_then(|stmt| stmt.node.as_mut())
-    else {
-        unreachable!("index_statement gave the statement");
-    };
-    if let Some(relation) = statement.relation.as_mut() {
-        crate::restore_engine_name(sql, relation)?;
+    let statement = index_statement(&parsed, sql)?;
+    let name = index_name_token(sql, statement)?;
+    let (index, relation) = (statement.id(), statement.relation().map(View::id));
+    let has_mangled_name = statement.idxname().is_some_and(names::is_mangled_name);
+    let tree = parsed.ast_mut();
+    if let Some(relation) = relation {
+        crate::restore_engine_name(sql, tree, relation)?;
     }
-    // pg_query gives no place for the name of the index.
-    if names::is_mangled_name(&statement.idxname) {
-        statement.idxname =
-            turso_ast::Name::from_string(&sql[name.start as usize..name.end as usize])
-                .as_str()
-                .to_string();
+    // The parse tree gives no place for the name of the index.
+    if has_mangled_name {
+        let name = turso_ast::Name::from_string(&sql[name.start as usize..name.end as usize]);
+        let name = push_name(tree, name.as_str())?;
+        tree.get_mut(index).idxname = Some(name);
     }
     Ok(parsed)
 }
@@ -67,19 +63,26 @@ pub fn rename_table_in_stored_index(
     from: &str,
     to: &str,
 ) -> Result<Option<String>, ParseError> {
-    let mut index = stored_index(stored)?;
-    let Some(relation) = table_named(&mut index, from) else {
+    let (mut tree, index) = stored_index(stored)?;
+    let statement = built(&tree, index)?;
+    let Some(relation) = table_named(statement, from) else {
         return Ok(None);
     };
-    relation.relname = to.to_string();
-    // An expression can qualify a column with the old table name: `t.a`.
-    let (from, to) = (bare_table_name(from), bare_table_name(to));
-    for_each_column_ref(&mut index, &mut |fields| {
-        if let [.., table, _column] = fields {
-            rename_it(table, from, to);
+    let relation = relation.id();
+    let mut tables = Vec::new();
+    for_each_column_ref(statement, &mut |fields| {
+        if let [.., Some(table), _column] = fields.ids() {
+            tables.push(*table);
         }
     })?;
-    print_index(index).map(Some)
+    let name = push_name(&mut tree, to)?;
+    tree.get_mut(relation).relname = Some(name);
+    // An expression can qualify a column with the old table name: `t.a`.
+    let (from, to) = (bare_table_name(from), bare_table_name(to));
+    for table in tables {
+        rename_it(&mut tree, table, from, to)?;
+    }
+    print_index(&tree, index).map(Some)
 }
 
 /// The stored index text after column `from` of `table` is renamed to `to`. None when
@@ -90,82 +93,87 @@ pub fn rename_column_in_stored_index(
     from: &str,
     to: &str,
 ) -> Result<Option<String>, ParseError> {
-    let mut index = stored_index(stored)?;
-    if table_named(&mut index, table).is_none() {
+    let (mut tree, index) = stored_index(stored)?;
+    if table_named(built(&tree, index)?, table).is_none() {
         return Ok(None);
     }
-    let before = index.clone();
-    for key in &mut index.index_params {
-        if let Some(NodeEnum::IndexElem(key)) = key.node.as_mut() {
-            if key.name == from {
-                key.name = to.to_string();
+    // The checks read this copy, and the changes go to `tree`.
+    let before = tree.clone();
+    let statement = built(&before, index)?;
+    for key in statement.index_params().iter().flatten() {
+        if let NodeRef::IndexElem(key) = key {
+            if key.name().unwrap_or_default() == from {
+                let name = push_name(&mut tree, to)?;
+                tree.get_mut(key.id()).name = Some(name);
             }
         }
     }
     // An index expression reads no other table, so each column is of this table.
-    for_each_column_ref(&mut index, &mut |fields| {
-        if let Some(column) = fields.last_mut() {
-            rename_it(column, from, to);
-        }
+    let mut columns = Vec::new();
+    for_each_column_ref(statement, &mut |fields| {
+        columns.extend(fields.ids().last().copied().flatten());
     })?;
-    (index != before).then(|| print_index(index)).transpose()
+    for column in columns {
+        rename_it(&mut tree, column, from, to)?;
+    }
+    (!pg_ast::walk::equal_exact(&before, index.node(), &tree, index.node()))
+        .then(|| print_index(&tree, index))
+        .transpose()
 }
 
 /// The table of `index`, when core's name for it is `name`.
-fn table_named<'a>(index: &'a mut IndexStmt, name: &str) -> Option<&'a mut RangeVar> {
-    index
-        .relation
-        .as_mut()
-        .filter(|relation| relation.schemaname.is_empty() && relation.relname == name)
+fn table_named<'a>(index: View<'a, IndexStmt>, name: &str) -> Option<View<'a, RangeVar>> {
+    index.relation().filter(|relation| {
+        relation.schemaname().unwrap_or_default().is_empty()
+            && relation.relname().unwrap_or_default() == name
+    })
 }
 
 /// Calls `visit` with the name parts of each column ref in an expression key or the
 /// predicate. Refuses an unknown node, because a name in it would not be renamed.
-fn for_each_column_ref(
-    index: &mut IndexStmt,
-    visit: &mut impl FnMut(&mut [pg_query::protobuf::Node]),
+fn for_each_column_ref<'a>(
+    index: View<'a, IndexStmt>,
+    visit: &mut impl FnMut(ListRef<'a>),
 ) -> Result<(), ParseError> {
-    let keys = index
-        .index_params
-        .iter_mut()
-        .filter_map(|key| match key.node.as_mut() {
-            Some(NodeEnum::IndexElem(key)) => key.expr.as_deref_mut(),
-            _ => None,
-        });
-    for expression in keys.chain(index.where_clause.as_deref_mut()) {
+    let keys = index.index_params().iter().filter_map(|key| match key {
+        Some(NodeRef::IndexElem(key)) => key.expr(),
+        _ => None,
+    });
+    for expression in keys.chain(index.where_clause()) {
         for_each_node(expression, &mut |node| {
-            if let NodeEnum::ColumnRef(column) = node {
-                visit(&mut column.fields);
+            if let NodeRef::ColumnRef(column) = node {
+                visit(column.fields());
             }
         })?;
     }
     Ok(())
 }
 
-/// Parses the stored text of an index as its `CREATE INDEX` statement.
-fn stored_index(stored: &str) -> Result<IndexStmt, ParseError> {
-    let mut parsed = parse_stored_index(stored)?;
-    match parsed.protobuf.stmts[0]
-        .stmt
-        .take()
-        .and_then(|stmt| stmt.node)
-    {
-        Some(NodeEnum::IndexStmt(index)) => Ok(*index),
+/// Parses the stored text of an index as its `CREATE INDEX` statement. The tree is a copy
+/// of the arena of the parse, which the caller can change.
+fn stored_index(stored: &str) -> Result<(Ast, Id<IndexStmt>), ParseError> {
+    let parsed = parse_stored_index(stored)?;
+    match crate::first_statement(&parsed) {
+        Some(NodeRef::IndexStmt(index)) => Ok((index.ast().clone(), index.id())),
         _ => unreachable!("parse_stored_index gives one CREATE INDEX statement"),
     }
 }
 
-fn print_index(index: IndexStmt) -> Result<String, ParseError> {
-    NodeEnum::IndexStmt(Box::new(index))
-        .deparse(pg_query::DeparseOptions::default())
-        .map_err(|error| ParseError::not_supported(format!("this index definition: {error}")))
+fn print_index(tree: &Ast, index: Id<IndexStmt>) -> Result<String, ParseError> {
+    deparse_with_long_names(tree, index.node(), |error| {
+        ParseError::not_supported(format!("this index definition: {error}"))
+    })
 }
 
 /// The one CREATE INDEX statement of `parsed`.
-fn index_statement<'a>(parsed: &'a ParseResult, sql: &str) -> Result<&'a IndexStmt, ParseError> {
-    match parsed.protobuf.stmts.as_slice() {
-        [raw] => match raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
-            Some(NodeEnum::IndexStmt(statement)) => Some(&**statement),
+fn index_statement<'a>(
+    parsed: &'a ParseResult,
+    sql: &str,
+) -> Result<View<'a, IndexStmt>, ParseError> {
+    let statements: Vec<_> = parsed.statements().collect();
+    match statements.as_slice() {
+        [raw] => match raw.stmt() {
+            Some(NodeRef::IndexStmt(statement)) => Some(statement),
             _ => None,
         },
         _ => None,
@@ -177,25 +185,24 @@ fn index_statement<'a>(parsed: &'a ParseResult, sql: &str) -> Result<&'a IndexSt
     })
 }
 
-fn relation_location(statement: &IndexStmt) -> Result<usize, ParseError> {
+fn relation_location(statement: View<'_, IndexStmt>) -> Result<usize, ParseError> {
     statement
-        .relation
-        .as_ref()
-        .and_then(|relation| usize::try_from(relation.location).ok())
+        .relation()
+        .and_then(|relation| usize::try_from(relation.location()).ok())
         .ok_or_else(|| ParseError::internal_error("CREATE INDEX without the place of its table"))
 }
 
 /// The token of the index name: the token before the `ON` of the table.
-fn index_name_token(sql: &str, statement: &IndexStmt) -> Result<ScanToken, ParseError> {
-    if statement.idxname.is_empty() {
+fn index_name_token(sql: &str, statement: View<'_, IndexStmt>) -> Result<Token, ParseError> {
+    if statement.idxname().unwrap_or_default().is_empty() {
         return Err(ParseError::internal_error(
             "the stored text of an index has the name of the index",
         ));
     }
-    let tokens = pg_query::scan(sql)
-        .map_err(|error| ParseError::PgQuery(error.into()))?
-        .tokens;
-    let on = on_keyword_of_create_index(&tokens, relation_location(statement)?);
+    // PostgreSQL's scanner gives no comments, so the token before ON is the name.
+    let scan = crate::scan(sql)?;
+    let tokens = scan.tokens();
+    let on = on_keyword_of_create_index(tokens, relation_location(statement)?);
     Ok(tokens[on - 1])
 }
 
@@ -251,7 +258,7 @@ mod tests {
             rename_table_in_stored_index(stored, "__turso_ns2200_t", "__turso_ns2200_t2")
                 .unwrap()
                 .unwrap(),
-            "CREATE INDEX IF NOT EXISTS __turso_ns2200_i ON __turso_ns2200_t2 USING btree \
+            "CREATE INDEX IF NOT EXISTS __turso_ns2200_i ON __turso_ns2200_t2 \
              ((t2.a + public.t2.b), c) WHERE t2.a > 0 AND u.a IS NULL"
         );
         assert_eq!(
@@ -268,8 +275,8 @@ mod tests {
             rename_column_in_stored_index(stored, "__turso_ns2200_t", "a", "n")
                 .unwrap()
                 .unwrap(),
-            "CREATE UNIQUE INDEX __turso_ns2200_i ON __turso_ns2200_t USING btree \
-             (n, lower(t.n::text), (b + 1) DESC) WHERE n IS NOT NULL"
+            "CREATE UNIQUE INDEX __turso_ns2200_i ON __turso_ns2200_t \
+             (n, (lower(t.n::text)), (b + 1) DESC) WHERE n IS NOT NULL"
         );
         for (table, column) in [("__turso_ns2200_t", "z"), ("__turso_ns2200_u", "a")] {
             assert_eq!(
@@ -291,10 +298,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             stored,
-            format!("CREATE INDEX {index} ON {renamed} USING btree ((n + 1))")
+            format!("CREATE INDEX {index} ON {renamed} ((n + 1))")
         );
-        let index_statement = stored_index(&stored).unwrap();
-        assert_eq!(index_statement.idxname, index);
+        let (tree, index_statement) = stored_index(&stored).unwrap();
+        assert_eq!(
+            View::new(&tree, index_statement).unwrap().idxname(),
+            Some(index.as_str())
+        );
     }
 
     #[test]
@@ -322,7 +332,33 @@ mod tests {
             name_stored_index("CREATE INDEX i ON t ((a + 1)) WHERE a > 0", &index, &table).unwrap();
         let parsed = parse_stored_index(&stored).unwrap();
         let statement = index_statement(&parsed, &stored).unwrap();
-        assert_eq!(statement.idxname, index);
-        assert_eq!(statement.relation.as_ref().unwrap().relname, table);
+        assert_eq!(statement.idxname(), Some(index.as_str()));
+        assert_eq!(
+            statement.relation().unwrap().relname(),
+            Some(table.as_str())
+        );
+    }
+
+    #[test]
+    fn a_long_engine_name_is_printed_whole() {
+        let (index, table) = (long_name("i"), long_name("t"));
+        let stored =
+            name_stored_index("CREATE INDEX i ON t ((a + 1)) WHERE a > 0", &index, &table).unwrap();
+        assert_eq!(
+            rename_column_in_stored_index(&stored, &table, "a", "n")
+                .unwrap()
+                .unwrap(),
+            format!("CREATE INDEX {index} ON {table} ((n + 1)) WHERE n > 0")
+        );
+    }
+
+    /// The token before ON is the name of the index. A comment there is no token.
+    #[test]
+    fn a_comment_before_on_is_not_the_name_of_the_index() {
+        let (index, table) = (long_name("i"), long_name("t"));
+        let stored = name_stored_index("CREATE INDEX i /* c */ ON t (a)", &index, &table).unwrap();
+        let parsed = parse_stored_index(&stored).unwrap();
+        let statement = index_statement(&parsed, &stored).unwrap();
+        assert_eq!(statement.idxname(), Some(index.as_str()));
     }
 }
