@@ -210,9 +210,10 @@ The PostgreSQL frontend depends on postgres-types, distributed by the rust-postg
 * Homepage: https://github.com/sfackler/rust-postgres
 
 With its pg_parser feature, the PostgreSQL frontend depends on turso-pg-parser
-(the crates pg-parser, pg-ast, pg-lexer and pg-grammar-tables), distributed by
-its authors. Much of turso-pg-parser is translated or generated from the parser
-of PostgreSQL 18.7. Those parts are also under the PostgreSQL License:
+(the crates pg-parser, pg-ast, pg-lexer, pg-grammar-tables and pg-deparse),
+distributed by its authors. Much of turso-pg-parser is translated or generated
+from the parser of PostgreSQL 18.7. Those parts are also under the PostgreSQL
+License:
 
 * License: licenses/turso-pg-parser-mit-license.md (MIT License)
 * License: licenses/postgres-license.md (PostgreSQL License)
