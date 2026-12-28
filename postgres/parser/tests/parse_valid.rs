@@ -866,7 +866,14 @@ fn test_prepare_keeps_the_case_of_a_named_argument() {
     let Some(FrontendStmt::Prepare(prepared)) = frontend_stmt(sql, &parsed).unwrap() else {
         panic!("PREPARE is not a statement that the frontend runs");
     };
-    assert_eq!(prepared.query, r#"SELECT f("Foo" := $1)"#);
+    // pg_query's deparser writes `:=`. pg-deparse writes `=>`, as ruleutils.c
+    // does. Both give the same tree.
+    let arrow = if cfg!(feature = "pg_parser") {
+        "=>"
+    } else {
+        ":="
+    };
+    assert_eq!(prepared.query, format!(r#"SELECT f("Foo" {arrow} $1)"#));
 }
 
 /// The vendored libpg_query must have the grammar of the PostgreSQL version

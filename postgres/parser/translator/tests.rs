@@ -1583,7 +1583,7 @@ fn test_refresh_materialized_view() {
     // REFRESH is intercepted in pg_dispatch, but the translator should not error
     // if it encounters it — it falls to the catch-all arm.
     // For this test, just verify parsing succeeds.
-    assert!(!parsed.protobuf.nodes().is_empty());
+    assert!(crate::first_statement(&parsed).is_some());
 }
 
 // -----------------------------------------------------------------------

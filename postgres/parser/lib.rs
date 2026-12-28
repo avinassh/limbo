@@ -1429,14 +1429,13 @@ fn keyword_requires_quoting(ident: &str) -> bool {
     }
 }
 
-// The tests run with pg_query only, until a later commit runs them on
-// both paths.
-#[cfg(all(test, not(feature = "pg_parser")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// `collect_unqualified_type_names` finds a `TypeName` by its field names. A field
     /// that a new pg_query adds or renames fails here.
+    #[cfg(not(feature = "pg_parser"))]
     #[test]
     fn type_name_fields_are_the_fields_of_type_name() {
         use pg_query::protobuf::{node, Node, String as StringNode, TypeName};
@@ -1834,8 +1833,12 @@ mod tests {
         let result = parse(sql);
         assert!(result.is_ok());
 
-        let tables = get_tables(sql).unwrap();
-        assert_eq!(tables, vec!["users"]);
+        // Only the pg_query path has get_tables. Nothing in turso calls it.
+        #[cfg(not(feature = "pg_parser"))]
+        {
+            let tables = get_tables(sql).unwrap();
+            assert_eq!(tables, vec!["users"]);
+        }
     }
 
     #[test]
@@ -1850,6 +1853,8 @@ mod tests {
         assert!(parse(sql).is_ok());
     }
 
+    // Only the pg_query path has normalize. Nothing in turso calls it.
+    #[cfg(not(feature = "pg_parser"))]
     #[test]
     fn test_normalize() {
         let sql = "SELECT * FROM users WHERE age > 25 AND name = 'John'";
