@@ -4,8 +4,11 @@
 //! Clients such as pg_dump send `PREPARE` and `EXECUTE` as statements. The caller decides
 //! the types and converts each `EXECUTE` argument.
 
-use crate::pg_query;
-use pg_query::{NodeEnum, NodeRef};
+use std::sync::Arc;
+
+use pg_ast::view::a_const::Val;
+use pg_ast::view::NodeRef;
+use pg_ast::{Ast, NodeId};
 use turso_ast as ast;
 
 use crate::errcodes::{
@@ -15,7 +18,7 @@ use crate::errcodes::{
 use crate::translator::PostgreSQLTranslator;
 use crate::{ParseError, ParseResult};
 
-/// A prepared statement: its query, as pg_query prints it, and its parameter types.
+/// A prepared statement: its query, as pg-deparse prints it, and its parameter types.
 #[derive(Debug, Clone)]
 pub struct PgPrepareStmt {
     pub name: String,
@@ -27,7 +30,32 @@ pub struct PgPrepareStmt {
 #[derive(Debug, Clone)]
 pub struct PgExecuteStmt {
     pub name: String,
-    pub args: Vec<pg_query::protobuf::Node>,
+    pub args: Vec<ExecuteArgument>,
+}
+
+/// An argument of EXECUTE: an expression in a copy of the arena of the
+/// statement, which the arguments of one statement share. The caller keeps
+/// the arguments after the parse result is gone.
+#[derive(Clone)]
+pub struct ExecuteArgument {
+    tree: Arc<Ast>,
+    expr: NodeId,
+}
+
+impl ExecuteArgument {
+    fn expr(&self) -> NodeRef<'_> {
+        self.tree
+            .view(self.expr)
+            .expect("an EXECUTE argument is a node of its tree")
+    }
+}
+
+impl std::fmt::Debug for ExecuteArgument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ExecuteArgument")
+            .field(&self.expr())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -62,33 +90,28 @@ pub fn wrong_argument_count(name: &str, expected: usize, given: usize) -> (Strin
 pub fn try_extract_prepare(
     parse_result: &ParseResult,
 ) -> Result<Option<PgPrepareStmt>, ParseError> {
-    let Some((NodeRef::PrepareStmt(stmt), ..)) = parse_result.protobuf.nodes().into_iter().next()
-    else {
+    let Some(NodeRef::PrepareStmt(stmt)) = crate::first_statement(parse_result) else {
         return Ok(None);
     };
     let translator = PostgreSQLTranslator::new();
     let parameter_types = stmt
-        .argtypes
+        .argtypes()
         .iter()
-        .map(|node| match node.node.as_ref() {
-            Some(NodeEnum::TypeName(type_name)) => translator.translate_type_name(type_name),
+        .map(|node| match node {
+            Some(NodeRef::TypeName(type_name)) => translator.translate_type_name(type_name),
             _ => Err(ParseError::internal_error(
                 "a PREPARE parameter is not a type",
             )),
         })
         .collect::<Result<Vec<_>, _>>()?;
     let query = stmt
-        .query
-        .as_ref()
-        .and_then(|node| node.node.as_ref())
+        .query()
         .ok_or_else(|| ParseError::internal_error("PREPARE has no query"))?;
-    let query = query
-        .deparse(pg_query::DeparseOptions::default())
-        .map_err(|error| {
-            ParseError::not_supported(format!("this statement in PREPARE: {error}"))
-        })?;
+    let query = pg_deparse::deparse_stmt(query.ast(), query.id()).map_err(|error| {
+        ParseError::not_supported(format!("this statement in PREPARE: {error}"))
+    })?;
     Ok(Some(PgPrepareStmt {
-        name: stmt.name.clone(),
+        name: stmt.name().unwrap_or_default().to_string(),
         parameter_types,
         query,
     }))
@@ -98,27 +121,38 @@ pub fn try_extract_prepare(
 pub fn try_extract_execute(
     parse_result: &ParseResult,
 ) -> Result<Option<PgExecuteStmt>, ParseError> {
-    let Some((NodeRef::ExecuteStmt(stmt), ..)) = parse_result.protobuf.nodes().into_iter().next()
-    else {
+    let Some(NodeRef::ExecuteStmt(stmt)) = crate::first_statement(parse_result) else {
         return Ok(None);
     };
+    let tree = Arc::new(stmt.ast().clone());
+    // The grammar gives EXECUTE a list of expressions, with no NULL in it.
+    let args = stmt
+        .params()
+        .ids()
+        .iter()
+        .flatten()
+        .map(|&expr| ExecuteArgument {
+            tree: Arc::clone(&tree),
+            expr,
+        })
+        .collect();
     Ok(Some(PgExecuteStmt {
-        name: stmt.name.clone(),
-        args: stmt.params.clone(),
+        name: stmt.name().unwrap_or_default().to_string(),
+        args,
     }))
 }
 
 /// Refuses an EXECUTE argument with a subquery, a parameter or a window function, with
 /// PostgreSQL's errors. Returns the called function names, for the caller to check.
-pub fn check_execute_arguments(
-    args: &[pg_query::protobuf::Node],
-) -> Result<Vec<String>, ParseError> {
+///
+/// The walk is depth first and goes through every field of each node, so it meets the
+/// nodes in the order in which PostgreSQL's transformExpr raises these errors. pg_query's
+/// walk, which the copy of this function for pg_query uses, is breadth first and does not
+/// look into some nodes, such as the elements of `ARRAY[...]`.
+pub fn check_execute_arguments(args: &[ExecuteArgument]) -> Result<Vec<String>, ParseError> {
     let mut functions = Vec::new();
     for arg in args {
-        let Some(node) = arg.node.as_ref() else {
-            continue;
-        };
-        for (node, ..) in node.nodes() {
+        for node in arg.expr().descendants() {
             match node {
                 NodeRef::SubLink(_) => {
                     return Err(ParseError::sqlstate(
@@ -129,20 +163,18 @@ pub fn check_execute_arguments(
                 NodeRef::ParamRef(param) => {
                     return Err(ParseError::sqlstate(
                         ERRCODE_UNDEFINED_PARAMETER,
-                        format!("there is no parameter ${}", param.number),
+                        format!("there is no parameter ${}", param.number()),
                     ));
                 }
-                NodeRef::FuncCall(call) if call.over.is_some() => {
+                NodeRef::FuncCall(call) if call.over().is_some() => {
                     return Err(ParseError::sqlstate(
                         ERRCODE_WINDOWING_ERROR,
                         "window functions are not allowed in EXECUTE parameters",
                     ));
                 }
                 NodeRef::FuncCall(call) => {
-                    if let Some(NodeEnum::String(name)) =
-                        call.funcname.last().and_then(|name| name.node.as_ref())
-                    {
-                        functions.push(name.sval.clone());
+                    if let Some(Some(NodeRef::String(name))) = call.funcname().last() {
+                        functions.push(name.sval().to_string());
                     }
                 }
                 _ => {}
@@ -153,25 +185,24 @@ pub fn check_execute_arguments(
 }
 
 /// Whether an EXECUTE argument has type unknown: a string constant or NULL.
-pub fn argument_is_unknown(arg: &pg_query::protobuf::Node) -> bool {
-    use pg_query::protobuf::a_const::Val;
+pub fn argument_is_unknown(arg: &ExecuteArgument) -> bool {
     matches!(
-        arg.node.as_ref(),
-        Some(NodeEnum::AConst(constant)) if constant.isnull || matches!(constant.val, Some(Val::Sval(_)))
+        arg.expr(),
+        NodeRef::AConst(constant) if constant.isnull() || matches!(constant.val(), Some(Val::Sval(_)))
     )
 }
 
 /// Returns `SELECT (arg1), (arg2), ...`, one row with the value of each argument. With
 /// `types`, each value is cast to the type at the same position.
 pub fn arguments_query(
-    args: &[pg_query::protobuf::Node],
+    args: &[ExecuteArgument],
     types: Option<&[String]>,
 ) -> Result<String, ParseError> {
     let columns = args
         .iter()
         .enumerate()
         .map(|(index, arg)| {
-            let expr = crate::policy_condition::deparse_expr(arg)?;
+            let expr = crate::policy_condition::deparse_expr(arg.expr())?;
             Ok(match types {
                 Some(types) => format!("CAST(({expr}) AS {})", types[index]),
                 None => format!("({expr})"),
@@ -183,11 +214,10 @@ pub fn arguments_query(
 
 /// `DEALLOCATE [PREPARE] name` and `DEALLOCATE [PREPARE] ALL`.
 pub(crate) fn try_extract_deallocate(parse_result: &ParseResult) -> Option<PgDeallocateStmt> {
-    let (NodeRef::DeallocateStmt(stmt), ..) = parse_result.protobuf.nodes().into_iter().next()?
-    else {
+    let NodeRef::DeallocateStmt(stmt) = crate::first_statement(parse_result)? else {
         return None;
     };
     Some(PgDeallocateStmt {
-        name: (!stmt.isall).then(|| stmt.name.clone()),
+        name: (!stmt.isall()).then(|| stmt.name().unwrap_or_default().to_string()),
     })
 }
