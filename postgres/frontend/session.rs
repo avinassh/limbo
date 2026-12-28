@@ -4366,10 +4366,13 @@ mod tests {
             .unwrap();
             assert_eq!(
                 stored_table_sql(&conn, "u"),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_u (id int PRIMARY KEY, \
-                 title text, cost numeric(10, 2) CONSTRAINT positive_price CHECK (cost > 0), \
-                 qty int, \
-                 CONSTRAINT u_qty_check CHECK (qty < 100), CONSTRAINT u_title_key UNIQUE (title))"
+                format!(
+                    "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_u \
+                     (id {PRINTED_INT} PRIMARY KEY, title text, \
+                     cost {PRINTED_NUMERIC}(10, 2) CONSTRAINT positive_price CHECK (cost > 0), \
+                     qty {PRINTED_INT}, CONSTRAINT u_qty_check CHECK (qty < 100), \
+                     CONSTRAINT u_title_key UNIQUE (title))"
+                )
             );
         }
         {
@@ -4466,10 +4469,13 @@ mod tests {
             );
             assert_eq!(
                 stored_table_sql(&conn, "t"),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_t (id int PRIMARY KEY, \
-                 n int NOT NULL DEFAULT 7, price numeric(10, 2) DEFAULT 1.5, \
-                 day date DEFAULT '2024-02-28', note text DEFAULT 'none', \
-                 nothing int DEFAULT NULL)"
+                format!(
+                    "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_t \
+                     (id {PRINTED_INT} PRIMARY KEY, n {PRINTED_INT} NOT NULL DEFAULT 7, \
+                     price {PRINTED_NUMERIC}(10, 2) DEFAULT 1.5, \
+                     day date DEFAULT '2024-02-28', note text DEFAULT 'none', \
+                     nothing {PRINTED_INT} DEFAULT NULL)"
+                )
             );
         }
         let conn = connect_to_file(&path);
@@ -4499,9 +4505,13 @@ mod tests {
                     connect_to_file_without_mvcc(&path)
                 }
             };
+            // ALTER TABLE printed the text of a. The others are the texts of CREATE TABLE.
+            let altered = format!(
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_a (id {PRINTED_INT}, \
+                 v {PRINTED_INT} DEFAULT public.k(), CONSTRAINT a_pos CHECK (public.pos(id)))"
+            );
             let stored = [
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_a (id int, \
-                 v int DEFAULT public.k(), CONSTRAINT a_pos CHECK (public.pos(id)))",
+                altered.as_str(),
                 "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_c (id int, \
                  v int CONSTRAINT c_v_check CHECK (public.pos(v)), \
                  CONSTRAINT c_id_check CHECK (public.pos(id) AND public.pos(id)))",
@@ -4617,8 +4627,12 @@ mod tests {
         assert_eq!(
             stored_sql_of_tables(&conn),
             [
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_a (id int, t text, \
-                 v int DEFAULT public.abs(1, 2) + pg_catalog.abs(-1))",
+                format!(
+                    "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_a \
+                     (id {PRINTED_INT}, t text, \
+                     v {PRINTED_INT} DEFAULT public.abs(1, 2) + pg_catalog.abs(-1))"
+                )
+                .as_str(),
                 "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_two (id int \
                  CONSTRAINT two_id_check CHECK (public.pos(id)), \
                  t text CONSTRAINT two_t_check CHECK (s2.pos(t)))",
@@ -5303,8 +5317,11 @@ mod tests {
                 .unwrap();
                 assert_eq!(
                     stored_table_sql(&conn, "u"),
-                    "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_u (id int, \
-                     feeling public.mood, later public.mood DEFAULT 'happy')",
+                    format!(
+                        "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_u \
+                         (id {PRINTED_INT}, feeling public.mood, \
+                         later public.mood DEFAULT 'happy')"
+                    ),
                     "mvcc={mvcc}"
                 );
             }
@@ -5320,6 +5337,24 @@ mod tests {
             );
         }
     }
+
+    /// `int` in a stored text that ALTER TABLE or a rename printed. The two
+    /// spellings give the same tree: gram.y reads `int` as the name
+    /// `pg_catalog.int4`. libpg_query's deparser prints that name as `int`,
+    /// and pg-deparse prints the name.
+    const PRINTED_INT: &str = if cfg!(feature = "pg_parser") {
+        "pg_catalog.int4"
+    } else {
+        "int"
+    };
+
+    /// `numeric` in a stored text that ALTER TABLE or a rename printed, as
+    /// [PRINTED_INT] is for `int`.
+    const PRINTED_NUMERIC: &str = if cfg!(feature = "pg_parser") {
+        "pg_catalog.numeric"
+    } else {
+        "numeric"
+    };
 
     /// The stored `sql` of each table in schema public, ordered by name.
     fn stored_sql_of_tables(conn: &PgConnection) -> Vec<String> {

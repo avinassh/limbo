@@ -312,13 +312,21 @@ fn index_text_follows_a_rename_of_its_table_and_of_a_column() {
         conn.execute("UPDATE u SET n = 9 WHERE id = 4").unwrap();
         assert_eq!(rows(&conn, ordered), ["1", "2", "4"], "mvcc {mvcc}");
         assert_eq!(engine_rows(&conn, "PRAGMA integrity_check"), ["ok"]);
+        // The renames printed the text of t_sum. libpg_query's deparser prints its
+        // access method. pg-deparse leaves out btree, which gram.y gives an index
+        // that names no access method.
+        let access_method = if cfg!(feature = "pg_parser") {
+            ""
+        } else {
+            "USING btree "
+        };
         assert_eq!(
             engine_rows(
                 &conn,
                 "SELECT sql FROM sqlite_schema WHERE type = 'index' AND tbl_name IN ('__turso_ns2200_u', '__turso_ns2200_other') ORDER BY rowid"
             ),
             [
-                "/* turso_frontend:postgres */ CREATE INDEX __turso_ns2200_t_sum ON __turso_ns2200_u USING btree ((u.n + b)) WHERE public.u.b >= 1",
+                format!("/* turso_frontend:postgres */ CREATE INDEX __turso_ns2200_t_sum ON __turso_ns2200_u {access_method}((u.n + b)) WHERE public.u.b >= 1").as_str(),
                 "/* turso_frontend:postgres */ CREATE INDEX __turso_ns2200_other_a ON __turso_ns2200_other ((a + 1))",
             ],
             "mvcc {mvcc}"
