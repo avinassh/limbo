@@ -155,7 +155,8 @@ pub fn rename_column_in_stored_table(
     to: &str,
 ) -> Result<Option<String>, ParseError> {
     let mut create = stored_create_table(stored)?;
-    let before = create.clone();
+    // A flag, not a copy of the tree: a copy of a deep tree could use all of the stack.
+    let mut changed = false;
     let names_table =
         |relation: &RangeVar| relation.schemaname.is_empty() && relation.relname == table;
     if create.relation.as_ref().is_some_and(names_table) {
@@ -163,6 +164,7 @@ pub fn rename_column_in_stored_table(
             if let Some(NodeEnum::ColumnDef(column)) = element.node.as_mut() {
                 if column.colname == from {
                     column.colname = to.to_string();
+                    changed = true;
                 }
             }
         }
@@ -174,26 +176,24 @@ pub fn rename_column_in_stored_table(
                 .chain(&mut constraint.fk_attrs)
                 .chain(&mut constraint.fk_del_set_cols);
             for column in own_columns {
-                rename_it(column, from, to);
+                changed |= rename_it(column, from, to);
             }
         });
         // A qualified column name can only name this table.
         for_each_column_ref(&mut create, &mut |fields| {
             if let Some(column) = fields.last_mut() {
-                rename_it(column, from, to);
+                changed |= rename_it(column, from, to);
             }
         })?;
     }
     for_each_constraint(&mut create.table_elts, &mut |constraint| {
         if constraint.pktable.as_ref().is_some_and(names_table) {
             for column in &mut constraint.pk_attrs {
-                rename_it(column, from, to);
+                changed |= rename_it(column, from, to);
             }
         }
     });
-    (create != before)
-        .then(|| print_create_table(create))
-        .transpose()
+    changed.then(|| print_create_table(create)).transpose()
 }
 
 /// An unqualified function call in an expression of a table statement.
@@ -434,8 +434,7 @@ pub(crate) fn merge_unique_with_primary_key(create: &mut CreateStmt) -> bool {
 }
 
 pub(crate) fn print_create_table(create: CreateStmt) -> Result<String, ParseError> {
-    NodeEnum::CreateStmt(create)
-        .deparse(pg_query::DeparseOptions::default())
+    crate::policy_condition::deparse_statement(NodeEnum::CreateStmt(create))
         .map_err(|error| ParseError::not_supported(format!("this table definition: {error}")))
 }
 
@@ -486,12 +485,14 @@ fn for_each_column_ref(
     result
 }
 
-/// Renames the string node `node` to `to` if it is `from`.
-pub(crate) fn rename_it(node: &mut Node, from: &str, to: &str) {
-    if let Some(NodeEnum::String(string)) = node.node.as_mut() {
-        if string.sval == from {
+/// Renames the string node `node` to `to` if it is `from`. Returns whether it did.
+pub(crate) fn rename_it(node: &mut Node, from: &str, to: &str) -> bool {
+    match node.node.as_mut() {
+        Some(NodeEnum::String(string)) if string.sval == from => {
             string.sval = to.to_string();
+            true
         }
+        _ => false,
     }
 }
 
@@ -567,7 +568,7 @@ mod tests {
             let turso_ast::Stmt::CreateTable {
                 body: turso_ast::CreateTableBody::ColumnsAndConstraints { constraints, .. },
                 ..
-            } = translator.translate(&parsed).unwrap()
+            } = translator.translate(parsed).unwrap()
             else {
                 panic!("the stored text is not a CREATE TABLE statement");
             };

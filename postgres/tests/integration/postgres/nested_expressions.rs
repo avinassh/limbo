@@ -183,6 +183,60 @@ fn long_lists_that_the_typer_makes_run_on_a_worker_stack() {
     });
 }
 
+/// The frontend rewrites some statements before it runs them: it merges a
+/// UNIQUE constraint into the PRIMARY KEY, prints the stored text of a policy,
+/// a domain or a table, and runs the elements of CREATE SCHEMA and the
+/// arguments of EXECUTE as SQL. These steps change the parse tree in place.
+/// A copy of a deep tree would overflow the stack of a debug build.
+#[test]
+fn statements_that_the_frontend_rewrites_run_on_a_worker_stack() {
+    on_stack(WORKER_STACK, |conn| {
+        conn.execute("CREATE TABLE t (x int)").unwrap();
+        conn.execute(format!("CREATE POLICY p ON t USING (x = {})", scalar(80)))
+            .unwrap();
+        let sum = |terms: usize| vec!["1"; terms].join(" + ");
+        conn.execute(format!("CREATE TABLE r (y int DEFAULT {})", sum(40)))
+            .unwrap();
+        conn.execute("ALTER TABLE r RENAME COLUMN y TO z").unwrap();
+        conn.execute("PREPARE q(bigint) AS SELECT $1").unwrap();
+        for sql in [
+            format!(
+                "CREATE TABLE c (y int PRIMARY KEY UNIQUE DEFAULT {})",
+                sum(300)
+            ),
+            format!("CREATE DOMAIN d AS int DEFAULT {}", sum(300)),
+            format!(
+                "CREATE SCHEMA s CREATE TABLE c (y int DEFAULT {})",
+                sum(250)
+            ),
+            format!("EXECUTE q({})", sum(300)),
+        ] {
+            let err = conn.execute(&sql).unwrap_err();
+            assert_eq!(err.sqlstate, "54001", "{}: {err}", &sql[..24]);
+            conn.execute("SELECT 42::bigint").unwrap();
+        }
+    });
+}
+
+/// A policy is parsed a second time to check its stored text. On a stack
+/// that is smaller than the stack of a worker, it gives a result or the
+/// depth error.
+#[test]
+fn a_small_stack_can_prepare_a_policy_or_return_a_depth_error() {
+    for kib in [192, 240] {
+        on_stack(kib << 10, |conn| {
+            conn.execute("CREATE TABLE t (x int)").unwrap();
+            for depth in [4, 12, 16, 40, 80] {
+                let sql = format!("CREATE POLICY p ON t USING (x = {})", scalar(depth));
+                if let Err(err) = conn.prepare(sql) {
+                    assert_eq!(err.sqlstate, "54001", "depth {depth}: {err}");
+                }
+            }
+            conn.execute("SELECT 42::bigint").unwrap();
+        });
+    }
+}
+
 fn scalar(depth: usize) -> String {
     format!("{}1::bigint{}", "(SELECT ".repeat(depth), ")".repeat(depth))
 }

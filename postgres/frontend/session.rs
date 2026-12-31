@@ -582,11 +582,11 @@ fn translate_parsed<'a>(
         return Err(in_failed_sql_transaction_error());
     }
 
-    if let Some(execute) = turso_pg_parser::prepared::try_extract_execute(&parse_result)
+    if let Some(execute) = turso_pg_parser::prepared::try_extract_execute(&mut parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?
     {
         return Ok(Translation::Prepared(Box::new(execute_prepared(
-            pg_conn, &execute,
+            pg_conn, execute,
         )?)));
     }
 
@@ -613,7 +613,7 @@ fn translate_parsed<'a>(
 
     if let Some(names) = lock_table_names(&parse_result) {
         return Ok(Translation::Prepared(Box::new(
-            prepare_lock_table(pg_conn, sql, &parse_result, names)?
+            prepare_lock_table(pg_conn, sql, parse_result, names)?
                 .with_result_kind(result_kind)
                 .with_tx_tracking(
                     Arc::clone(&pg_conn.conn),
@@ -730,8 +730,10 @@ fn translate_parsed<'a>(
         })
         .with_unique_merged_into_primary_key()
         .with_parameter_types(parameter_types.to_vec());
+    let command = CommandTag::of(&parse_result);
+    let drops_matview = is_drop_matview(&parse_result);
     let translated = translator
-        .translate_with_prereqs(&parse_result)
+        .translate_with_prereqs(parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
     let sql = name_added_constraints(sql, &translated.chosen_constraint_names);
     // FIXME(pg-sequence-functions): PostgreSQL accepts `ALTER TABLE t ADD COLUMN id serial`.
@@ -751,7 +753,7 @@ fn translate_parsed<'a>(
     reject_catalog_ddl(&pg_conn.conn, translated.cmd.stmt())?;
     match translated.cmd.stmt() {
         ast::Stmt::DropView { view_name, .. } => {
-            let expected_kind = if is_drop_matview(&parse_result) {
+            let expected_kind = if drops_matview {
                 "materialized view"
             } else {
                 "view"
@@ -765,7 +767,7 @@ fn translate_parsed<'a>(
     }
     Ok(Translation::Translated(Box::new(TranslatedStatement {
         translated,
-        command: CommandTag::of(&parse_result),
+        command,
         sql,
         result_kind,
         marks_query_start,
@@ -826,7 +828,7 @@ fn check_statement_target(
 /// The query that PREPARE kept, with EXECUTE's arguments bound when it runs.
 fn execute_prepared(
     pg_conn: &Arc<PgConnectionInner>,
-    execute: &PgExecuteStmt,
+    mut execute: PgExecuteStmt,
 ) -> Result<crate::Statement> {
     let (prepared, transaction) = session_state(&pg_conn.conn)?
         .prepared(&execute.name)
@@ -838,7 +840,7 @@ fn execute_prepared(
     stmt.check_constants_read_in(transaction)
         .map_err(crate::Error::into_core_error)?;
     let parameter_types = crate::values::TextType::of_parameters(&stmt);
-    let Some(arguments) = execute_arguments_query(pg_conn, execute, &parameter_types)? else {
+    let Some(arguments) = execute_arguments_query(pg_conn, &mut execute, &parameter_types)? else {
         return Ok(stmt.with_executed_tag(tag));
     };
     let parameters = (1..=parameter_types.len())
@@ -857,11 +859,11 @@ fn execute_prepared(
 /// None when EXECUTE has no arguments.
 fn execute_arguments_query(
     pg_conn: &Arc<PgConnectionInner>,
-    execute: &PgExecuteStmt,
+    execute: &mut PgExecuteStmt,
     parameter_types: &[ast::DialectType],
 ) -> Result<Option<crate::Statement>> {
     let conn = &pg_conn.conn;
-    let args = &execute.args;
+    let args = &mut execute.args;
     if args.len() != parameter_types.len() {
         let (message, detail) = turso_pg_parser::prepared::wrong_argument_count(
             &execute.name,
@@ -2135,7 +2137,7 @@ fn resolve_reg_constants<'a>(
     constants.sort_by_key(|constant| constant.location);
     let creates_domain = CommandTag::of(&parse_result) == CommandTag::CreateDomain;
     let created = created_table(conn, &parse_result);
-    let created_sequences = created_sequences(conn, &parse_result)?;
+    let created_sequences = created_sequences(conn, &sql, &parse_result)?;
     let mut sql = sql.into_owned();
     for constant in constants.iter().rev() {
         // The table that the statement creates does not exist yet, so a
@@ -2355,8 +2357,11 @@ fn created_sequence<'a>(
 
 /// The sequences that a CREATE or ALTER TABLE creates for serial and identity columns.
 /// Fails when the statement cannot be translated.
+/// `parse_result` is the parse result of `sql`. The translation takes a parse result of its
+/// own, so this parses `sql` again: a copy of a deep tree could use all of the stack.
 fn created_sequences(
     conn: &Arc<Connection>,
+    sql: &str,
     parse_result: &turso_pg_parser::ParseResult,
 ) -> Result<Vec<SerialSequence>> {
     if turso_pg_parser::create_table_name(parse_result).is_none()
@@ -2364,6 +2369,7 @@ fn created_sequences(
     {
         return Ok(Vec::new());
     }
+    let parse_result = turso_pg_parser::parse(sql).map_err(sql_parse_error)?;
     let conn_for_names = Arc::clone(conn);
     PostgreSQLTranslator::new()
         .with_relation_name_check(move |schema, name| {
@@ -2876,7 +2882,7 @@ fn prepare_set_transaction(
 fn prepare_lock_table(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &str,
-    parse_result: &turso_pg_parser::ParseResult,
+    parse_result: turso_pg_parser::ParseResult,
     names: Vec<Vec<String>>,
 ) -> Result<crate::Statement> {
     // The translation refuses modes other than ACCESS SHARE. `SELECT 0 FROM t1, t2 LIMIT 0`
@@ -5662,7 +5668,7 @@ mod tests {
         let columns = |sql: &str| {
             let parsed = turso_pg_parser::parse(sql).unwrap();
             let stmt = turso_pg_parser::translator::PostgreSQLTranslator::new()
-                .translate(&parsed)
+                .translate(parsed)
                 .unwrap();
             let turso_core::ast::Stmt::CreateTable {
                 body: turso_core::ast::CreateTableBody::ColumnsAndConstraints { columns, .. },

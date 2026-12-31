@@ -94,21 +94,23 @@ pub fn rename_column_in_stored_index(
     if table_named(&mut index, table).is_none() {
         return Ok(None);
     }
-    let before = index.clone();
+    // A flag, not a copy of the tree: a copy of a deep tree could use all of the stack.
+    let mut changed = false;
     for key in &mut index.index_params {
         if let Some(NodeEnum::IndexElem(key)) = key.node.as_mut() {
             if key.name == from {
                 key.name = to.to_string();
+                changed = true;
             }
         }
     }
     // An index expression reads no other table, so each column is of this table.
     for_each_column_ref(&mut index, &mut |fields| {
         if let Some(column) = fields.last_mut() {
-            rename_it(column, from, to);
+            changed |= rename_it(column, from, to);
         }
     })?;
-    (index != before).then(|| print_index(index)).transpose()
+    changed.then(|| print_index(index)).transpose()
 }
 
 /// The table of `index`, when core's name for it is `name`.
@@ -156,8 +158,7 @@ fn stored_index(stored: &str) -> Result<IndexStmt, ParseError> {
 }
 
 fn print_index(index: IndexStmt) -> Result<String, ParseError> {
-    NodeEnum::IndexStmt(Box::new(index))
-        .deparse(pg_query::DeparseOptions::default())
+    crate::policy_condition::deparse_statement(NodeEnum::IndexStmt(Box::new(index)))
         .map_err(|error| ParseError::not_supported(format!("this index definition: {error}")))
 }
 

@@ -14,8 +14,7 @@ use crate::ParseError;
 /// prints them. A condition can only read the columns of the policy's
 /// table, and without the table's name the text stays valid after the
 /// table is renamed. A condition that does not read back as the same expression is refused.
-pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> {
-    let mut condition = condition.clone();
+pub(crate) fn written_condition(mut condition: Node) -> Result<String, ParseError> {
     for_each_node(&mut condition, &mut |node| {
         if let NodeEnum::ColumnRef(column) = node {
             let names_a_column = matches!(
@@ -27,9 +26,9 @@ pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> 
             }
         }
     })?;
-    let text = deparse_expr(&condition)?;
     let translator = PostgreSQLTranslator::new();
     let written = translator.translate_expr(&condition)?;
+    let text = deparse_expr(&mut condition)?;
     match translator.translate_function_body(&format!("SELECT {text}")) {
         Ok(read_back) if read_back == written => Ok(text),
         // The read-back runs deeper in the stack than the translation of the
@@ -46,137 +45,262 @@ pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> 
     }
 }
 
-/// Calls `visit` with `node` and every node in it. These are the nodes the
-/// translator accepts in an expression. A subquery's FROM is not visited,
+/// Calls `visit` with `node` and every node in it, each node before the nodes in it. These
+/// are the nodes the translator accepts in an expression. A subquery's FROM is not visited,
 /// because the engine refuses a policy whose subquery reads a table.
 pub(crate) fn for_each_node(
     node: &mut Node,
     visit: &mut impl FnMut(&mut NodeEnum),
 ) -> Result<(), ParseError> {
-    let Some(node) = node.node.as_mut() else {
-        return Ok(());
-    };
-    visit(node);
-    let mut children = Vec::new();
-    match node {
-        NodeEnum::AConst(_)
-        | NodeEnum::ColumnRef(_)
-        | NodeEnum::ParamRef(_)
-        | NodeEnum::SqlvalueFunction(_)
-        | NodeEnum::String(_)
-        | NodeEnum::AStar(_)
-        | NodeEnum::SetToDefault(_) => {}
-        NodeEnum::AExpr(expr) => {
-            children.extend(boxed(&mut expr.lexpr).chain(boxed(&mut expr.rexpr)))
-        }
-        NodeEnum::BoolExpr(expr) => children.extend(&mut expr.args),
-        NodeEnum::NullTest(test) => children.extend(boxed(&mut test.arg)),
-        NodeEnum::BooleanTest(test) => children.extend(boxed(&mut test.arg)),
-        NodeEnum::CaseExpr(case) => children.extend(
-            boxed(&mut case.arg)
-                .chain(&mut case.args)
-                .chain(boxed(&mut case.defresult)),
-        ),
-        NodeEnum::CaseWhen(when) => {
-            children.extend(boxed(&mut when.expr).chain(boxed(&mut when.result)))
-        }
-        NodeEnum::CoalesceExpr(expr) => children.extend(&mut expr.args),
-        NodeEnum::MinMaxExpr(expr) => children.extend(&mut expr.args),
-        NodeEnum::CollateClause(collate) => children.extend(boxed(&mut collate.arg)),
-        NodeEnum::TypeCast(cast) => children.extend(boxed(&mut cast.arg)),
-        NodeEnum::FuncCall(call) => children.extend(
-            call.args
-                .iter_mut()
-                .chain(&mut call.agg_order)
-                .chain(boxed(&mut call.agg_filter)),
-        ),
-        NodeEnum::SortBy(sort) => children.extend(boxed(&mut sort.node)),
-        NodeEnum::SubLink(link) => {
-            children.extend(boxed(&mut link.testexpr).chain(boxed(&mut link.subselect)))
-        }
-        NodeEnum::SelectStmt(select) => return for_each_node_of_select(select, visit),
-        NodeEnum::ResTarget(target) => {
-            children.extend(target.indirection.iter_mut().chain(boxed(&mut target.val)))
-        }
-        NodeEnum::RowExpr(row) => children.extend(&mut row.args),
-        NodeEnum::AArrayExpr(array) => children.extend(&mut array.elements),
-        NodeEnum::AIndirection(indirection) => {
-            children.extend(boxed(&mut indirection.arg).chain(&mut indirection.indirection))
-        }
-        NodeEnum::AIndices(indices) => {
-            children.extend(boxed(&mut indices.lidx).chain(boxed(&mut indices.uidx)))
-        }
-        NodeEnum::NamedArgExpr(arg) => children.extend(boxed(&mut arg.arg)),
-        NodeEnum::List(list) => children.extend(&mut list.items),
-        _ => {
-            return Err(ParseError::not_supported(
-                "this expression in a stored definition",
-            ))
-        }
-    }
-    for child in children {
-        for_each_node(child, visit)?;
-    }
-    Ok(())
+    walk_nodes!(node, visit, mut)
 }
 
-fn for_each_node_of_select(
-    select: &mut SelectStmt,
-    visit: &mut impl FnMut(&mut NodeEnum),
+/// [for_each_node] for a tree that the walk does not change.
+pub(crate) fn for_each_node_ref(
+    node: &Node,
+    visit: &mut impl FnMut(&NodeEnum),
 ) -> Result<(), ParseError> {
-    let children = select
-        .distinct_clause
-        .iter_mut()
-        .chain(&mut select.target_list)
-        .chain(boxed(&mut select.where_clause))
-        .chain(&mut select.group_clause)
-        .chain(boxed(&mut select.having_clause))
-        .chain(&mut select.values_lists)
-        .chain(&mut select.sort_clause)
-        .chain(boxed(&mut select.limit_offset))
-        .chain(boxed(&mut select.limit_count));
-    for child in children {
-        for_each_node(child, visit)?;
-    }
-    for side in [&mut select.larg, &mut select.rarg].into_iter().flatten() {
-        for_each_node_of_select(side, visit)?;
-    }
-    Ok(())
+    walk_nodes!(node, visit)
 }
 
-fn boxed(node: &mut Option<Box<Node>>) -> impl Iterator<Item = &mut Node> {
-    node.as_deref_mut().into_iter()
+/// The body of [for_each_node] and [for_each_node_ref]. With `mut`, it walks mutable
+/// references. The walk keeps the nodes still to visit in a vector, not on the stack of the
+/// thread, so a deep tree cannot overflow that stack.
+macro_rules! walk_nodes {
+    ($node:expr, $visit:expr $(, $mut:tt)?) => {{
+        enum Part<'a> {
+            Node(&'a $($mut)? Node),
+            Select(&'a $($mut)? SelectStmt),
+        }
+        let mut pending = vec![Part::Node($node)];
+        let mut children = Vec::new();
+        while let Some(part) = pending.pop() {
+            let node = match part {
+                Part::Node(node) => node,
+                Part::Select(select) => {
+                    children.extend(
+                        (& $($mut)? select.distinct_clause)
+                            .into_iter()
+                            .chain(& $($mut)? select.target_list)
+                            .chain(boxed(& $($mut)? select.where_clause))
+                            .chain(& $($mut)? select.group_clause)
+                            .chain(boxed(& $($mut)? select.having_clause))
+                            .chain(& $($mut)? select.values_lists)
+                            .chain(& $($mut)? select.sort_clause)
+                            .chain(boxed(& $($mut)? select.limit_offset))
+                            .chain(boxed(& $($mut)? select.limit_count))
+                            .map(Part::Node),
+                    );
+                    children.extend(
+                        boxed(& $($mut)? select.larg)
+                            .chain(boxed(& $($mut)? select.rarg))
+                            .map(Part::Select),
+                    );
+                    pending.extend(children.drain(..).rev());
+                    continue;
+                }
+            };
+            let Some(node) = & $($mut)? node.node else {
+                continue;
+            };
+            $visit(& $($mut)? *node);
+            match node {
+                NodeEnum::AConst(_)
+                | NodeEnum::ColumnRef(_)
+                | NodeEnum::ParamRef(_)
+                | NodeEnum::SqlvalueFunction(_)
+                | NodeEnum::String(_)
+                | NodeEnum::AStar(_)
+                | NodeEnum::SetToDefault(_) => {}
+                NodeEnum::AExpr(expr) => children.extend(
+                    boxed(& $($mut)? expr.lexpr)
+                        .chain(boxed(& $($mut)? expr.rexpr))
+                        .map(Part::Node),
+                ),
+                NodeEnum::BoolExpr(expr) => {
+                    children.extend((& $($mut)? expr.args).into_iter().map(Part::Node))
+                }
+                NodeEnum::NullTest(test) => {
+                    children.extend(boxed(& $($mut)? test.arg).map(Part::Node))
+                }
+                NodeEnum::BooleanTest(test) => {
+                    children.extend(boxed(& $($mut)? test.arg).map(Part::Node))
+                }
+                NodeEnum::CaseExpr(case) => children.extend(
+                    boxed(& $($mut)? case.arg)
+                        .chain(& $($mut)? case.args)
+                        .chain(boxed(& $($mut)? case.defresult))
+                        .map(Part::Node),
+                ),
+                NodeEnum::CaseWhen(when) => children.extend(
+                    boxed(& $($mut)? when.expr)
+                        .chain(boxed(& $($mut)? when.result))
+                        .map(Part::Node),
+                ),
+                NodeEnum::CoalesceExpr(expr) => {
+                    children.extend((& $($mut)? expr.args).into_iter().map(Part::Node))
+                }
+                NodeEnum::MinMaxExpr(expr) => {
+                    children.extend((& $($mut)? expr.args).into_iter().map(Part::Node))
+                }
+                NodeEnum::CollateClause(collate) => {
+                    children.extend(boxed(& $($mut)? collate.arg).map(Part::Node))
+                }
+                NodeEnum::TypeCast(cast) => {
+                    children.extend(boxed(& $($mut)? cast.arg).map(Part::Node))
+                }
+                NodeEnum::FuncCall(call) => children.extend(
+                    (& $($mut)? call.args)
+                        .into_iter()
+                        .chain(& $($mut)? call.agg_order)
+                        .chain(boxed(& $($mut)? call.agg_filter))
+                        .map(Part::Node),
+                ),
+                NodeEnum::SortBy(sort) => {
+                    children.extend(boxed(& $($mut)? sort.node).map(Part::Node))
+                }
+                NodeEnum::SubLink(link) => children.extend(
+                    boxed(& $($mut)? link.testexpr)
+                        .chain(boxed(& $($mut)? link.subselect))
+                        .map(Part::Node),
+                ),
+                NodeEnum::SelectStmt(select) => children.push(Part::Select(select)),
+                NodeEnum::ResTarget(target) => children.extend(
+                    (& $($mut)? target.indirection)
+                        .into_iter()
+                        .chain(boxed(& $($mut)? target.val))
+                        .map(Part::Node),
+                ),
+                NodeEnum::RowExpr(row) => {
+                    children.extend((& $($mut)? row.args).into_iter().map(Part::Node))
+                }
+                NodeEnum::AArrayExpr(array) => {
+                    children.extend((& $($mut)? array.elements).into_iter().map(Part::Node))
+                }
+                NodeEnum::AIndirection(indirection) => children.extend(
+                    boxed(& $($mut)? indirection.arg)
+                        .chain(& $($mut)? indirection.indirection)
+                        .map(Part::Node),
+                ),
+                NodeEnum::AIndices(indices) => children.extend(
+                    boxed(& $($mut)? indices.lidx)
+                        .chain(boxed(& $($mut)? indices.uidx))
+                        .map(Part::Node),
+                ),
+                NodeEnum::NamedArgExpr(arg) => {
+                    children.extend(boxed(& $($mut)? arg.arg).map(Part::Node))
+                }
+                NodeEnum::List(list) => {
+                    children.extend((& $($mut)? list.items).into_iter().map(Part::Node))
+                }
+                _ => {
+                    return Err(ParseError::not_supported(
+                        "this expression in a stored definition",
+                    ))
+                }
+            }
+            // The first child is visited first.
+            pending.extend(children.drain(..).rev());
+        }
+        Ok(())
+    }};
+}
+use walk_nodes;
+
+/// The node in `node`, if there is one. With a mutable `node`, a mutable node.
+fn boxed<B: Boxed>(node: B) -> std::option::IntoIter<B::Node> {
+    node.boxed()
 }
 
-/// The text pg_query prints for `expr`.
-pub(crate) fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
+/// An optional boxed node that [boxed] reads through a shared or a mutable reference.
+trait Boxed {
+    type Node;
+
+    fn boxed(self) -> std::option::IntoIter<Self::Node>;
+}
+
+impl<'a, T> Boxed for &'a Option<Box<T>> {
+    type Node = &'a T;
+
+    fn boxed(self) -> std::option::IntoIter<&'a T> {
+        self.as_deref().into_iter()
+    }
+}
+
+impl<'a, T> Boxed for &'a mut Option<Box<T>> {
+    type Node = &'a mut T;
+
+    fn boxed(self) -> std::option::IntoIter<&'a mut T> {
+        self.as_deref_mut().into_iter()
+    }
+}
+
+/// The text pg_query prints for `expr`. The deparser reads `expr` in place, and `expr` is
+/// the same after the call: a copy of a deep tree could use all of the stack.
+pub(crate) fn deparse_expr(expr: &mut Node) -> Result<String, ParseError> {
     use pg_query::protobuf::{LimitOption, ResTarget, SetOperation};
 
-    let select = NodeEnum::SelectStmt(Box::new(SelectStmt {
+    let select = SelectStmt {
         target_list: vec![Node {
             node: Some(NodeEnum::ResTarget(Box::new(ResTarget {
-                val: Some(Box::new(expr.clone())),
+                val: Some(Box::new(std::mem::take(expr))),
                 ..Default::default()
             }))),
         }],
         op: SetOperation::SetopNone as i32,
         limit_option: LimitOption::Default as i32,
         ..Default::default()
-    }));
-    let sql = select
-        .deparse(pg_query::DeparseOptions::default())
-        // pg_query fails to deparse only a node that it does not support.
-        .map_err(|e| {
-            ParseError::sqlstate(
-                crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
-                e.to_string(),
-            )
-        })?;
+    };
+    let statement = parse_result_of(NodeEnum::SelectStmt(Box::new(select)));
+    let sql = statement.deparse(pg_query::DeparseOptions::default());
+    *expr = statement
+        .stmts
+        .into_iter()
+        .next()
+        .and_then(|statement| statement.stmt?.node)
+        .and_then(|select| match select {
+            NodeEnum::SelectStmt(select) => select.target_list.into_iter().next()?.node,
+            _ => None,
+        })
+        .and_then(|target| match target {
+            NodeEnum::ResTarget(target) => target.val,
+            _ => None,
+        })
+        .map(|value| *value)
+        .expect("the deparser does not change the statement");
+    // pg_query fails to deparse only a node that it does not support.
+    let sql = sql.map_err(|e| {
+        ParseError::sqlstate(
+            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            e.to_string(),
+        )
+    })?;
     sql.strip_prefix("SELECT ")
         .map(str::to_string)
         .ok_or_else(|| {
             ParseError::internal_error(format!("unexpected deparse of an expression: {sql}"))
         })
+}
+
+/// The text pg_query prints for the statement `statement`. Unlike `NodeEnum::deparse`, it
+/// takes the statement, so that no copy of a deep tree uses all of the stack.
+pub(crate) fn deparse_statement(statement: NodeEnum) -> Result<String, pg_query::Error> {
+    parse_result_of(statement).deparse(pg_query::DeparseOptions::default())
+}
+
+/// A parse result with the one statement `statement`, the input of the deparser.
+fn parse_result_of(statement: NodeEnum) -> pg_query::protobuf::ParseResult {
+    pg_query::protobuf::ParseResult {
+        // libpg_query does not read the version.
+        version: 0,
+        stmts: vec![pg_query::protobuf::RawStmt {
+            stmt: Some(Box::new(Node {
+                node: Some(statement),
+            })),
+            stmt_location: 0,
+            stmt_len: 0,
+        }],
+    }
 }
 
 /// Rewrites `x IN (SELECT v)` with no FROM or other clause to `x = (SELECT v)`, which the
