@@ -51,6 +51,16 @@ The PostgreSQL version is the version in `postgres/version`. A test in
 - The copy uses the versions of `itertools`, `serde`, `serde_json` and
   `thiserror` of the workspace: itertools 0.14 in place of 0.10, and thiserror 2
   in place of 1.
+- The copy uses a fork of Prost 0.13.5, from the git repository
+  avinassh/prost (see `postgres/parser/Cargo.toml`), in place of Prost 0.13.5
+  of crates.io. The fork lets a decode call give its own recursion limit and
+  check the stack that is left. `query.rs` (in `parse_inner`,
+  `parse_plpgsql_protobuf` and `scan`) and `summary.rs` (in `summary`) call
+  `decode_with_options` with `crate::depth::decode_options()` in place of
+  `decode`. A deep parse tree then fails with a depth error, and does not
+  overflow the stack. The messages and the wire format do not change, so
+  `protobuf.rs` is the same. crates.io does not accept a crate with a git
+  dependency, so `turso_pg_parser` cannot be published while it uses the fork.
 - `build.rs` is in `postgres/parser`, the directory of the crate, and rustfmt
   formats it. It finds libpg_query in `pg_query/libpg_query`, and it has no
   lines for the `clippy` feature of pg_query.

@@ -19,12 +19,15 @@ path = "lib.rs"
 
 [dependencies]
 itertools = { workspace = true }
-# The version of prost-build that made pg_query/protobuf.rs.
-prost = "0.13.5"
+# prost 0.13.5, the version of prost-build that made pg_query/protobuf.rs,
+# with per-call decode options and a stack check. See pg_query/VENDORED.md.
+prost = { git = "https://github.com/avinassh/prost", rev = "22914366e7b62dcd9e6c8b7fd1457edcf5b0cb4e", features = ["stack-check"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-turso_ast = { workspace = true }
+# The stacker feature turns on the stack checks of turso_ast, which also give
+# the reserve of the stack check of the decoder.
+turso_ast = { workspace = true, features = ["stacker"] }
 
 [build-dependencies]
 bindgen = "0.66.1"

@@ -375,7 +375,8 @@ expect {
 expect @tursopg error {
 }
 
-# The parse tree of the expression nests more deeply than tursopg reads.
+# A long expression parses, but tursopg refuses a RETURN of a value other than
+# NEW, OLD or NULL.
 @compat-gap "syntax:plpgsql-return"
 test plpgsql-return-of-a-deep-expression {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1; END $$;

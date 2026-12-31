@@ -205,12 +205,6 @@ fn parse_error(error: pg_query::Error) -> ParseError {
                 });
             ParseError::sqlstate(sqlstate, message)
         }
-        // FIXME(pg-parse-tree): prost refuses a protobuf message nested more than 100 levels.
-        // A parse tree that skips protobuf would let tursopg parse such a statement.
-        pg_query::Error::Decode(_) => ParseError::sqlstate(
-            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
-            "statement nests more deeply than the parser of tursopg accepts".to_string(),
-        ),
         error => ParseError::PgQuery(error.into()),
     }
 }

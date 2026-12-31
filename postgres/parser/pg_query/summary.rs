@@ -45,7 +45,7 @@ fn summary_inner(statement: &str, parser_options: ParserOptions, truncate_limit:
     } else {
         let data = unsafe { std::slice::from_raw_parts(result.summary.data as *const u8, result.summary.len as usize) };
         let stderr = unsafe { CStr::from_ptr(result.stderr_buffer) }.to_string_lossy().to_string();
-        protobuf::SummaryResult::decode(data).map_err(Error::Decode).map(|result| SummaryResult::new(result, stderr))
+        protobuf::SummaryResult::decode_with_options(data, crate::depth::decode_options()).map_err(Error::Decode).map(|result| SummaryResult::new(result, stderr))
     };
     unsafe { pg_query_free_summary_parse_result(result) };
     parse_result
