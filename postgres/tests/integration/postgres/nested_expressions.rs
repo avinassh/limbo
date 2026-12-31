@@ -139,6 +139,50 @@ fn a_function_body_too_deep_for_the_parser_is_a_depth_error() {
     });
 }
 
+/// The translator writes one level for each field of a chain of field
+/// selections, and the passes after it recurse one time for each level. A
+/// chain higher than the height limit gives 54001.
+#[test]
+fn a_long_chain_of_field_selections_is_a_depth_error() {
+    on_stack(WORKER_STACK, |conn| {
+        conn.execute("CREATE TABLE t (x int)").unwrap();
+        let err = conn.execute("SELECT (1).a").unwrap_err();
+        assert_eq!(err.sqlstate, "42809", "{err}");
+        for sql in [
+            format!("SELECT (1){}", ".a".repeat(2000)),
+            format!("SELECT (t){} FROM t", ".x".repeat(10_000)),
+        ] {
+            let err = conn.execute(&sql).unwrap_err();
+            assert_eq!(err.sqlstate, "54001", "{err}");
+        }
+        conn.execute("SELECT 42::bigint").unwrap();
+    });
+}
+
+/// The typer makes a list of OR for an IN list, and a list of AND or OR for
+/// a comparison of two rows. A long list is a tree of halves, as the
+/// translator writes a list.
+#[test]
+fn long_lists_that_the_typer_makes_run_on_a_worker_stack() {
+    on_stack(WORKER_STACK, |conn| {
+        conn.execute("CREATE TABLE t (x int)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+        let rows = vec!["(1,1)"; 5000].join(", ");
+        let columns = vec!["x"; 5000].join(", ");
+        let fields = vec!["1"; 1664].join(", ");
+        for sql in [
+            format!("SELECT (1,1) IN ({rows})"),
+            format!("SELECT 1 IN ({columns}) FROM t"),
+            format!("SELECT ROW({fields}) = ROW({fields})"),
+            format!("SELECT ROW({fields}) <> ROW({fields})"),
+            format!("SELECT ROW({fields}) IS DISTINCT FROM ROW({fields})"),
+        ] {
+            conn.execute(&sql)
+                .unwrap_or_else(|err| panic!("{}: {err}", &sql[..30]));
+        }
+    });
+}
+
 fn scalar(depth: usize) -> String {
     format!("{}1::bigint{}", "(SELECT ".repeat(depth), ")".repeat(depth))
 }

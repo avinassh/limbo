@@ -623,15 +623,20 @@ impl ParseState<'_> {
             )
             .into());
         }
-        let mut result: Option<Expr> = None;
-        for (larg, rarg) in largs.into_iter().zip(rargs) {
-            let cmp = self.make_distinct_op(opname, larg, rarg)?;
-            result = Some(match result {
-                None => cmp,
-                Some(result) => make_bool_expr(true, result, cmp),
-            });
+        if largs.is_empty() {
+            return Ok(make_bool_const(false));
         }
-        Ok(result.unwrap_or_else(|| make_bool_const(false)))
+        let mut cmps = Vec::with_capacity(largs.len());
+        for (larg, rarg) in largs.into_iter().zip(rargs) {
+            cmps.push(self.make_distinct_op(opname, larg, rarg)?);
+        }
+        // PostgreSQL makes a chain with one level for each pair. A row can have 1664 fields,
+        // and the passes after the typer recurse one time for each level, so the list has
+        // halves.
+        // FIXME(pg-ruleutils): PostgreSQL prints the chain with the parentheses of each level,
+        // and tursopg prints one list. A stack check in each pass after the typer lets the
+        // typer keep the chain.
+        Ok(make_bool_list(cmps, Operator::Or))
     }
 
     /// Port of `make_row_comparison_op`.
@@ -655,9 +660,8 @@ impl ParseState<'_> {
             CompareType::Gt => (false, Some(Strategy::Greater)),
         };
         let Some(strategy) = strategy else {
-            let mut opexprs = opexprs.into_iter();
-            let first = opexprs.next().expect("more than one comparison");
-            return Ok(opexprs.fold(first, |result, cmp| make_bool_expr(or, result, cmp)));
+            let operator = if or { Operator::Or } else { Operator::And };
+            return Ok(make_bool_list(opexprs, operator));
         };
         // For each pair, uses the first btree family that lists the operator with the shared
         // meaning, and that family's comparison function, as PostgreSQL does (ExecInitExprRec).
@@ -850,7 +854,7 @@ impl ParseState<'_> {
             .collect();
         let nonvars = has_var.iter().filter(|has_var| !**has_var).count();
 
-        let mut result: Option<Expr> = None;
+        let mut result = Vec::with_capacity(1);
         let mut rest = rexprs;
         if nonvars > 1 {
             let mut all_types = vec![self.expr_type(&lexpr)?];
@@ -886,7 +890,7 @@ impl ParseState<'_> {
                     multidims: false,
                     collation: CollationId::NONE,
                 });
-                result = Some(self.make_scalar_array_op(&opname, use_or, lexpr.clone(), newa)?);
+                result.push(self.make_scalar_array_op(&opname, use_or, lexpr.clone(), newa)?);
                 // PostgreSQL types an untyped parameter inside the array comparison's node.
                 // The comparisons below copy that node, so give them the new type.
                 self.refresh_coerced_param(&mut lexpr);
@@ -894,6 +898,7 @@ impl ParseState<'_> {
             }
         }
 
+        result.reserve(rest.len());
         for rexpr in rest {
             let cmp = if is_row_expr(&lexpr) && is_row_expr(&rexpr) {
                 let largs = row_args(lexpr.clone());
@@ -901,13 +906,20 @@ impl ParseState<'_> {
             } else {
                 self.make_op(&opname, Some(lexpr.clone()), rexpr)?
             };
-            let cmp = self.coerce_to_boolean(cmp, "IN")?;
-            result = Some(match result {
-                None => cmp,
-                Some(result) => make_bool_expr(use_or, result, cmp),
-            });
+            result.push(self.coerce_to_boolean(cmp, "IN")?);
         }
-        Ok(result.expect("PostgreSQL's grammar gives IN at least one value"))
+        // PostgreSQL makes a chain with one level for each item. An IN list can have
+        // thousands of items, and the passes after the typer recurse one time for each
+        // level, so the list has halves.
+        // FIXME(pg-ruleutils): PostgreSQL prints the chain with the parentheses of each level,
+        // and tursopg prints one list. A stack check in each pass after the typer lets the
+        // typer keep the chain.
+        assert!(
+            !result.is_empty(),
+            "PostgreSQL's grammar gives IN at least one value"
+        );
+        let operator = if use_or { Operator::Or } else { Operator::And };
+        Ok(make_bool_list(result, operator))
     }
 
     /// Port of `transformAExprBetween`.
