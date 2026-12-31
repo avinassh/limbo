@@ -42,6 +42,37 @@ expect error {
     division by zero
 }
 
+# The planner reads a list from left to right, also a long list, and drops
+# the terms after the first constant that decides the result.
+test true-in-a-long-or-list-drops-the-failing-arms-after-it {
+    SELECT false OR false OR true OR 1 / 0 = 1, false OR true OR false OR 1 / 0 = 1;
+}
+expect {
+    t|t
+}
+
+test false-in-a-long-and-list-drops-the-failing-arms-after-it {
+    SELECT true AND true AND false AND 1 / 0 = 1, true AND false AND true AND 1 / 0 = 1;
+}
+expect {
+    f|f
+}
+
+test true-in-a-group-of-or-drops-the-failing-arms-after-the-group {
+    SELECT false OR (false OR true) OR 1 / 0 = 1, (false OR (true OR 1 / 0 = 1)) OR 1 / 0 = 1;
+}
+expect {
+    t|t
+}
+
+test failing-arm-before-true-in-a-long-or-list-fails {
+    SELECT false OR false OR 1 / 0 = 1 OR true;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
 test null-or-keeps-a-failing-arm {
     SELECT NULL OR 1 / 0 = 1;
 }

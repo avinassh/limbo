@@ -53,6 +53,47 @@ pub(super) fn make_bool_expr(or: bool, left: Expr, right: Expr) -> Expr {
     Expr::Binary(Box::new(left), operator, Box::new(right))
 }
 
+/// `makeBoolExpr` for a list of AND or OR with one or more `terms`. The tree has halves of the
+/// list, as the translator writes a list, so that its height grows with the logarithm of the
+/// length of the list.
+pub(super) fn make_bool_list(mut terms: Vec<Expr>, operator: Operator) -> Expr {
+    assert!(!terms.is_empty(), "a list of AND or OR has a term");
+    if terms.len() == 1 {
+        return terms.pop().expect("the list has one term");
+    }
+    let right = terms.split_off(terms.len().div_ceil(2));
+    Expr::Binary(
+        Box::new(make_bool_list(terms, operator)),
+        operator,
+        Box::new(make_bool_list(right, operator)),
+    )
+}
+
+/// The terms of the list of AND or OR in `expr`, from left to right. A half of the list and a
+/// group of the same operator in parentheses are not terms: their terms are.
+pub(super) fn bool_terms(expr: Expr, operator: Operator) -> Vec<Expr> {
+    let mut terms = Vec::new();
+    let mut rest = vec![expr];
+    while let Some(expr) = rest.pop() {
+        match expr {
+            Expr::Binary(left, same, right) if same == operator => {
+                rest.push(*right);
+                rest.push(*left);
+            }
+            Expr::Parenthesized(mut group) if is_group_of(&group, operator) => {
+                rest.push(*group.pop().expect("the group has one expression"));
+            }
+            term => terms.push(term),
+        }
+    }
+    terms
+}
+
+/// Whether `exprs`, in parentheses, is a group of `operator`: one AND or one OR.
+fn is_group_of(exprs: &[Box<Expr>], operator: Operator) -> bool {
+    matches!(exprs, [inner] if matches!(**inner, Expr::Binary(_, same, _) if same == operator))
+}
+
 /// `makeBoolExpr(NOT_EXPR, ...)`.
 pub(super) fn make_not(arg: Expr) -> Expr {
     Expr::Unary(UnaryOperator::Not, Box::new(arg))

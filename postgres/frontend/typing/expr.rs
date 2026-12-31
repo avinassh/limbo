@@ -33,8 +33,8 @@ use crate::typing::coerce::CoercionContext;
 use crate::typing::func::FuncDetailCode;
 use crate::typing::namespace::{get_collation_oid, QualifiedName};
 use crate::typing::nodes::{
-    as_typed, dialect_type, expression_returns_set, for_each_child, for_each_child_mut,
-    make_bool_const, make_bool_expr, make_const_node, make_not, typed,
+    as_typed, bool_terms, dialect_type, expression_returns_set, for_each_child, for_each_child_mut,
+    make_bool_const, make_bool_expr, make_bool_list, make_const_node, make_not, typed,
 };
 use crate::typing::oids::*;
 use crate::typing::typer::ParseState;
@@ -1507,9 +1507,6 @@ fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
 /// `SELECT true OR 1 / 0 = 1` would fail. PostgreSQL's planner drops the right arm and returns
 /// true. PostgreSQL's parse analysis keeps both arms: pg_depend has the columns of the right
 /// arm, and pg_get_expr prints it.
-// FIXME(pg-const-fold): hand-codes simplify_or_arguments and simplify_and_arguments for a
-// written TRUE or FALSE. Constant folding in the planner replaces this, and also folds
-// `1 = 1 OR x`.
 pub(super) fn simplify_bool_arms(expr: &mut Expr) {
     if let Expr::Typed(node) = expr {
         match &mut **node {
@@ -1522,18 +1519,39 @@ pub(super) fn simplify_bool_arms(expr: &mut Expr) {
             _ => {}
         }
     }
+    if let Expr::Binary(_, operator @ (Operator::And | Operator::Or), _) = expr {
+        let operator = *operator;
+        return simplify_bool_list(expr, operator);
+    }
     let mut visit = |child: &mut Expr| -> Result<()> {
         simplify_bool_arms(child);
         Ok(())
     };
     for_each_child_mut(expr, &mut visit).expect("the visitor does not fail");
-    let Expr::Binary(left, operator @ (Operator::And | Operator::Or), right) = expr else {
-        return;
-    };
-    let or = matches!(operator, Operator::Or);
-    if constant_bool(left) == Some(or) && can_drop_arm(right) {
-        *expr = std::mem::take(&mut **left);
+}
+
+/// Port of `simplify_or_arguments` and `simplify_and_arguments` for the list of AND or OR
+/// in `expr`. The planner reads the terms from left to right, also the terms of a group of
+/// the same operator in the list, and stops at the first TRUE of OR or FALSE of AND. It never
+/// computes the terms after that constant. The tree of the list has no effect on the result:
+/// `false OR true OR false OR 1 / 0 = 1` is true.
+// FIXME(pg-const-fold): hand-codes simplify_or_arguments and simplify_and_arguments for a
+// written TRUE or FALSE. The planner also drops the terms before the constant and the other
+// constants, but core then would not compute a constant in those terms that fails. Constant
+// folding in the planner replaces this, and also folds `1 = 1 OR x`.
+fn simplify_bool_list(expr: &mut Expr, operator: Operator) {
+    let stop_at = matches!(operator, Operator::Or);
+    let mut kept = Vec::new();
+    let mut stopped = false;
+    for mut term in bool_terms(std::mem::take(expr), operator) {
+        if stopped && can_drop_arm(&term) {
+            continue;
+        }
+        simplify_bool_arms(&mut term);
+        stopped |= constant_bool(&term) == Some(stop_at);
+        kept.push(term);
     }
+    *expr = make_bool_list(kept, operator);
 }
 
 /// Returns the value of a non-NULL boolean constant.
