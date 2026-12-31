@@ -9,6 +9,7 @@ use crate::pg_query;
 use pg_query::protobuf::{CommonTableExpr, JoinType, SetOperation};
 use serde_json::Value;
 
+use crate::depth::enter_level;
 use crate::errcodes::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_RECURSION};
 use crate::ParseError;
 
@@ -18,9 +19,8 @@ pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool
     let names: Vec<&str> = ctes.iter().map(|cte| cte.ctename.as_str()).collect();
     let queries: Vec<Value> = ctes
         .iter()
-        .map(|cte| serde_json::to_value(&cte.ctequery))
-        .collect::<Result<_, _>>()
-        .map_err(|error| ParseError::internal_error(error.to_string()))?;
+        .map(|cte| crate::depth::to_json(&cte.ctequery))
+        .collect::<Result<_, _>>()?;
 
     // Port of makeDependencyGraph.
     let mut depends_on = Vec::with_capacity(ctes.len());
@@ -56,7 +56,7 @@ pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool
     for &item in &order {
         if recursive[item] {
             check_well_formed_recursion(names[item], &queries[item])?;
-        } else if inner_recursive_with_names(&queries[item], names[item]) {
+        } else if inner_recursive_with_names(&queries[item], names[item])? {
             // FIXME(pg-with-scope): PostgreSQL lets a query of WITH RECURSIVE see later queries.
             // Core sees only earlier ones. A scope that the dialect gives replaces this.
             return Err(ParseError::not_supported(format!(
@@ -69,18 +69,29 @@ pub(crate) fn check_recursive_with(ctes: &[&CommonTableExpr]) -> Result<Vec<bool
 }
 
 /// Whether a WITH RECURSIVE in `value` gives the name `name` to a query.
-fn inner_recursive_with_names(value: &Value, name: &str) -> bool {
+fn inner_recursive_with_names(value: &Value, name: &str) -> Result<bool, ParseError> {
+    let _stack = enter_level()?;
     match value {
-        Value::Array(items) => items
-            .iter()
-            .any(|item| inner_recursive_with_names(item, name)),
-        Value::Object(fields) => fields.iter().any(|(field, value)| {
-            field == "with_clause"
-                && value["recursive"] == true
-                && inner_ctes(value).iter().any(|(inner, _)| *inner == name)
-                || inner_recursive_with_names(value, name)
-        }),
-        _ => false,
+        Value::Array(items) => {
+            for item in items {
+                if inner_recursive_with_names(item, name)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Value::Object(fields) => {
+            for (field, value) in fields {
+                let names_it = field == "with_clause"
+                    && value["recursive"] == true
+                    && inner_ctes(value).iter().any(|(inner, _)| *inner == name);
+                if names_it || inner_recursive_with_names(value, name)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -313,6 +324,7 @@ impl<'a> WellFormedWalker<'a> {
 
     /// The SelectStmt case of `checkWellFormedRecursionWalker`.
     fn select(&mut self, statement: &'a Value) -> Result<(), ParseError> {
+        let _stack = enter_level()?;
         let with = &statement["with_clause"];
         if with.is_null() {
             return self.select_statement(statement);
@@ -405,6 +417,7 @@ fn walk_children<'a>(
     value: &'a Value,
     visit: &mut impl FnMut(&'a str, &'a Value) -> Result<(), ParseError>,
 ) -> Result<(), ParseError> {
+    let _stack = enter_level()?;
     match value {
         Value::Array(items) => items.iter().try_for_each(|item| walk_children(item, visit)),
         Value::Object(_) => match tagged_node(value) {
@@ -442,6 +455,7 @@ fn walk_node_children<'a>(
     node: &'a Value,
     visit: &mut impl FnMut(&'a str, &'a Value) -> Result<(), ParseError>,
 ) -> Result<(), ParseError> {
+    let _stack = enter_level()?;
     let Some(fields) = node.as_object() else {
         return Ok(());
     };

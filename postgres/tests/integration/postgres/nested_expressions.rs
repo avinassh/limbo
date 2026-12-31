@@ -58,21 +58,51 @@ fn scalar_subqueries_run_on_a_worker_stack() {
     });
 }
 
+/// A chain of UNION ALL nests to the left in the parse tree: each term adds
+/// one message. A chain up to the limit of the parse tree runs. A longer chain
+/// gives 54001, and the worker goes on.
 #[test]
 fn long_union_chain_runs_on_a_worker_stack() {
     on_stack(WORKER_STACK, |conn| {
-        for terms in [120, 512] {
+        let chain = |terms: usize| vec!["SELECT 1"; terms].join(" UNION ALL ");
+        for terms in [120, 512, 800] {
+            conn.execute(format!("SELECT count(*) FROM ({}) AS terms", chain(terms)))
+                .unwrap();
+        }
+        // libpg_query writes no parse tree with more than 4096 nested
+        // messages. A chain of `n` terms at the top of a statement has
+        // `n + 7`. A debug build uses more stack for each message, and the
+        // decoder can stop with the depth error before the limit.
+        match conn.execute(chain(4096 - 8)) {
+            Ok(()) => {}
+            Err(err) if cfg!(debug_assertions) => assert_eq!(err.sqlstate, "54001", "{err}"),
+            Err(err) => panic!("{err}"),
+        }
+        let err = conn.execute(chain(4096 - 7)).unwrap_err();
+        assert_eq!(err.sqlstate, "54001", "{err}");
+        assert_eq!(err.message, "stack depth limit exceeded");
+        conn.execute("SELECT 42::bigint").unwrap();
+    });
+}
+
+/// The check of a WITH RECURSIVE query walks the parse tree with recursion,
+/// one level for each term of a UNION ALL chain. In a debug build, a chain of
+/// 1000 terms overflowed a 2 MiB stack and stopped the process.
+#[test]
+fn long_union_chain_in_a_recursive_query_runs_on_a_worker_stack() {
+    on_stack(WORKER_STACK, |conn| {
+        for terms in [1000, 2000] {
             let sql = format!(
-                "SELECT count(*) FROM ({}) AS terms",
+                "WITH RECURSIVE r(a) AS ({} UNION ALL SELECT a + 1 FROM r WHERE a < 3) \
+                 SELECT count(*) FROM r",
                 vec!["SELECT 1"; terms].join(" UNION ALL ")
             );
-            conn.execute(sql).unwrap();
+            match conn.execute(sql) {
+                Ok(()) => {}
+                Err(err) if cfg!(debug_assertions) => assert_eq!(err.sqlstate, "54001", "{err}"),
+                Err(err) => panic!("{terms}: {err}"),
+            }
         }
-        let too_long = format!(
-            "SELECT count(*) FROM ({}) AS terms",
-            vec!["SELECT 1"; 1000].join(" UNION ALL ")
-        );
-        assert_eq!(conn.execute(too_long).unwrap_err().sqlstate, "54001");
         conn.execute("SELECT 42::bigint").unwrap();
     });
 }
@@ -122,9 +152,9 @@ fn excess_depth_does_not_stop_the_worker() {
 #[test]
 fn a_function_body_too_deep_for_the_parser_is_a_depth_error() {
     on_stack(WORKER_STACK, |conn| {
-        // libpg_query writes no parse tree with more than 640 nested
+        // libpg_query writes no parse tree with more than 4096 nested
         // messages, and each `+` adds two.
-        let sum = format!("1{}", "+1".repeat(400));
+        let sum = format!("1{}", "+1".repeat(2100));
         for sql in [
             format!(
                 "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN {sum}; END $$"
@@ -213,6 +243,49 @@ fn statements_that_the_frontend_rewrites_run_on_a_worker_stack() {
         ] {
             let err = conn.execute(&sql).unwrap_err();
             assert_eq!(err.sqlstate, "54001", "{}: {err}", &sql[..24]);
+            conn.execute("SELECT 42::bigint").unwrap();
+        }
+    });
+}
+
+/// Some checks read a copy of the parse tree as JSON: the search for type
+/// names in a statement that stores its text, and the check of WITH
+/// RECURSIVE. The copy and its walks recurse for each level. Without a check
+/// of the stack, 150 nested scalar subqueries overflowed the stack of a
+/// debug build.
+#[test]
+fn statements_that_are_read_as_json_run_on_a_worker_stack() {
+    on_stack(WORKER_STACK, |conn| {
+        conn.execute("CREATE TABLE t (x bigint)").unwrap();
+        let deep = scalar(150);
+        // A domain and a DEFAULT refuse a subquery with 0A000, as PostgreSQL
+        // does. A release build has enough stack to get to that check.
+        for (sql, refusal) in [
+            (format!("CREATE POLICY p ON t USING (x = {deep})"), None),
+            (format!("CREATE TABLE c (y bigint CHECK (y = {deep}))"), None),
+            (format!("CREATE INDEX i ON t (x) WHERE x = {deep}"), None),
+            (
+                format!("CREATE DOMAIN d AS bigint CHECK (VALUE = {deep})"),
+                Some("0A000"),
+            ),
+            (
+                format!("ALTER TABLE t ALTER COLUMN x SET DEFAULT {deep}"),
+                Some("0A000"),
+            ),
+            (
+                format!(
+                    "WITH RECURSIVE r(a) AS (SELECT {deep} UNION ALL SELECT a + 1 FROM r WHERE a < 3) \
+                     SELECT count(*) FROM r"
+                ),
+                None,
+            ),
+        ] {
+            let err = conn.execute(&sql).unwrap_err();
+            assert!(
+                err.sqlstate == "54001" || Some(err.sqlstate) == refusal,
+                "{}: {err}",
+                &sql[..24]
+            );
             conn.execute("SELECT 42::bigint").unwrap();
         }
     });

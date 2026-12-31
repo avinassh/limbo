@@ -2849,7 +2849,7 @@ impl PostgreSQLTranslator {
         select: &pg_query::protobuf::SelectStmt,
         context: SelectContext,
     ) -> Result<ast::Select, ParseError> {
-        let _stack = ast::stack::Guard::enter().map_err(|_| crate::depth::stack_depth_limit())?;
+        let _stack = crate::depth::enter_level()?;
         if context != SelectContext::Into && select.into_clause.is_some() {
             return Err(ParseError::syntax_error(
                 "SELECT ... INTO is not allowed here",
@@ -3484,7 +3484,7 @@ impl PostgreSQLTranslator {
         join_expr: &pg_query::protobuf::JoinExpr,
         joins: &mut Vec<ast::JoinedSelectTable>,
     ) -> Result<ast::SelectTable, ParseError> {
-        let _stack = ast::stack::Guard::enter().map_err(|_| crate::depth::stack_depth_limit())?;
+        let _stack = crate::depth::enter_level()?;
         if join_expr.alias.is_some() {
             return Err(
                 ParseError::not_supported("an alias on a parenthesized JOIN")
@@ -3695,7 +3695,7 @@ impl PostgreSQLTranslator {
         &self,
         translate: impl FnOnce() -> Result<T, ParseError>,
     ) -> Result<T, ParseError> {
-        let _stack = ast::stack::Guard::enter().map_err(|_| crate::depth::stack_depth_limit())?;
+        let _stack = crate::depth::enter_level()?;
         let siblings = self.child_height.replace(0);
         let result = translate();
         let height = self.child_height.replace(siblings) + 1;

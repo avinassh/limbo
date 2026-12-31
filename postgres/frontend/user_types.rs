@@ -2206,7 +2206,8 @@ pub(crate) fn qualify_stored_type_names<'a>(
     sql: Cow<'a, str>,
     parse_result: turso_pg_parser::ParseResult,
 ) -> turso_core::Result<(Cow<'a, str>, turso_pg_parser::ParseResult)> {
-    let names = turso_pg_parser::unqualified_type_names_of_table_statement(&parse_result);
+    let names = turso_pg_parser::unqualified_type_names_of_table_statement(&parse_result)
+        .map_err(sql_parse_error)?;
     if names.is_empty() {
         return Ok((sql, parse_result));
     }

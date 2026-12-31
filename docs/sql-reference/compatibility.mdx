@@ -77,6 +77,37 @@ overflow the stack of Turso. Thus Turso does not load such a view: a statement
 that reads it gets an error, `ALTER TABLE` gets the error of the limit, and
 `DROP VIEW` removes the view. A database with such a trigger does not open.
 
+### Nesting limits of the PostgreSQL frontend
+
+The PostgreSQL frontend stops a statement that nests too deeply with SQLSTATE
+`54001` and the message `stack depth limit exceeded`, as PostgreSQL does when a
+statement goes past `max_stack_depth`. The connection stays open, and the next
+statement runs. The limits are not the limits of PostgreSQL, so a statement
+that PostgreSQL runs can fail:
+
+| Limit | Value | Error |
+|-------|-------|-------|
+| Nested messages in the parse tree of a statement | 4096 | `54001` `stack depth limit exceeded` |
+| Height of an expression | 100 | `54001` `stack depth limit exceeded` |
+| Depth of nested queries | 500 | `42601` `Query is nested too deeply (maximum depth 500)` |
+| Levels of the parser stack | 10,000 | `42601` `memory exhausted at or near ...` |
+
+The parse tree of libpg_query has one message for each node of the statement,
+and some nodes add more than one level. For example, a chain of `UNION ALL`
+with `n` terms has `n + 7` nested messages at the top of a statement, so a
+chain of more than 4088 terms fails. The height of an expression counts each
+operator, function call and scalar subquery that holds another one, as in
+`1 + (1 + (...))` or `(SELECT (SELECT ...))`. The parser stack limit and its
+error are the same as in PostgreSQL.
+
+The frontend also checks the stack that is left before each level of the
+parse tree, of a query and of an expression, and fails with `54001` when
+little stack is left. Thus a statement can fail before it gets to a limit of
+the table. A thread with a smaller stack, or a debug build, which uses more
+stack for each level, fails at a smaller depth. The same limits apply to the
+body of a SQL or PL/pgSQL function when `CREATE FUNCTION` parses it, and to
+the stored text of a table, an index, a policy or a domain.
+
 ## PostgreSQL schema metadata
 
 The PostgreSQL opening functions initialize the relation catalog before returning
