@@ -80,6 +80,10 @@ default = [
     "conn_raw_api",
 ]
 fs = ["turso_core/fs"]
+# Turns on the stack checks of the planner, for the tests of deep statements on
+# small stacks. CI runs the tests with --all-features. Without the feature the
+# checks are off, as in a default build of tursodb.
+stacker = ["turso_core/stacker"]
 uuid = ["turso_core/uuid"]
 time = ["turso_core/time"]
 json = ["turso_core/json"]
