@@ -23,6 +23,9 @@ use crate::ParseError;
 // its hint would give the error of PostgreSQL.
 pub(crate) fn compile(sql: &str) -> Result<PLpgSqlFunction, ParseError> {
     let result = pg_query::parse_plpgsql_protobuf(sql).map_err(|error| {
+        if let Some(error) = crate::depth::depth_error(&error) {
+            return error;
+        }
         let message = match error {
             pg_query::Error::Parse(message) => message,
             other => other.to_string(),
@@ -107,14 +110,15 @@ fn is_null(expr: &PLpgSqlExpr) -> Result<bool, ParseError> {
 /// SELECT whose target list is the expression. The compiler checked the
 /// syntax of the expression, and gives the mode that parses it.
 fn parse_expression(expr: &PLpgSqlExpr) -> Result<pg_query::ParseResult, ParseError> {
-    pg_query::parse(&expr.query, expr.parse_mode).map_err(|error| match error {
-        // The parse tree of a deep expression nests more deeply than its
-        // decoder accepts.
-        pg_query::Error::Decode(_) => crate::parse_error(error),
-        error => ParseError::internal_error(format!(
-            "the PL/pgSQL expression {:?} does not parse: {error}",
-            expr.query
-        )),
+    pg_query::parse(&expr.query, expr.parse_mode).map_err(|error| {
+        // The compiler parsed the expression, but its parse tree can be too
+        // deep for libpg_query or for the decoder.
+        crate::depth::depth_error(&error).unwrap_or_else(|| {
+            ParseError::internal_error(format!(
+                "the PL/pgSQL expression {:?} does not parse: {error}",
+                expr.query
+            ))
+        })
     })
 }
 
