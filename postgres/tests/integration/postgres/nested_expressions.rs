@@ -37,15 +37,17 @@ fn scalar_subqueries_run_on_a_worker_stack() {
         conn.execute("EXECUTE p").unwrap();
         conn.execute(format!("SELECT {} AS x INTO c", scalar(64)))
             .unwrap();
-        // A debug build uses more stack for each level, and can stop with the
-        // depth error before the height limit.
-        match conn.execute(format!("SELECT {}", scalar(99))) {
+        // 99 subqueries and the constant are 100 levels, the height limit.
+        // The cast of `scalar` would add a level. A debug build uses more
+        // stack for each level, and can stop with the depth error before the
+        // height limit.
+        let uncast = |depth| format!("SELECT {}1{}", "(SELECT ".repeat(depth), ")".repeat(depth));
+        match conn.execute(uncast(99)) {
             Ok(()) => {}
             Err(err) if cfg!(debug_assertions) => assert_eq!(err.sqlstate, "54001", "{err}"),
             Err(err) => panic!("{err}"),
         }
-        // The limit of the expression height.
-        let err = conn.execute(format!("SELECT {}", scalar(100))).unwrap_err();
+        let err = conn.execute(uncast(100)).unwrap_err();
         assert_eq!(err.sqlstate, "54001", "{err}");
         // Bison stops at 10,000 levels of its parser stack, with the syntax
         // error of PostgreSQL.
