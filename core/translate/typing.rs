@@ -1060,7 +1060,7 @@ pub(in crate::translate) fn is_typed_node(node: &Expr) -> bool {
             matches!(operator, ast::Operator::And | ast::Operator::Or)
         }
         Expr::Unary(operator, _) => matches!(operator, ast::UnaryOperator::Not),
-        _ => false,
+        group => crate::translate::expr::is_bool_group(group),
     }
 }
 

@@ -180,6 +180,24 @@ expect {
     CREATE INDEX i01 ON t USING btree (a) WHERE r::oid = 't'::regclass::oid
 }
 
+# PostgreSQL keeps a list of AND or of OR as one BoolExpr, also a long one. A
+# list in parentheses in a list of the same operator is an argument of its own.
+test long-lists-of-and-and-of-or-print-as-postgresql-prints-them {
+    CREATE TABLE t (a int, b int, f bool, g bool DEFAULT (true AND false AND true AND (false AND true)), CONSTRAINT c1 CHECK (a > 0 AND b > 0 AND (a < 9 AND b < 9) AND f), CONSTRAINT c2 CHECK (a = 1 OR a = 2 OR a = 3 OR (b = 4 OR b = 5) OR a BETWEEN 6 AND 7 OR f));
+    CREATE INDEX i1 ON t (a) WHERE a > 1 AND a > 2 AND a > 3 AND a > 4 AND a > 5 AND f;
+    CREATE INDEX i2 ON t (a) WHERE a > 1 AND (b > 2 AND b > 3) AND a > 4 AND (b > 5 AND (b > 6 AND f));
+    SELECT conname, pg_get_constraintdef(oid), pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname;
+    SELECT c.relname, pg_get_expr(i.indpred, i.indrelid), pg_get_expr(i.indpred, i.indrelid, true) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 't'::regclass ORDER BY c.relname;
+    SELECT pg_get_expr(adbin, adrelid), pg_get_expr(adbin, adrelid, true) FROM pg_attrdef WHERE adrelid = 't'::regclass;
+}
+expect {
+    c1|CHECK (((a > 0) AND (b > 0) AND ((a < 9) AND (b < 9)) AND f))|CHECK (a > 0 AND b > 0 AND a < 9 AND b < 9 AND f)
+    c2|CHECK (((a = 1) OR (a = 2) OR (a = 3) OR ((b = 4) OR (b = 5)) OR ((a >= 6) AND (a <= 7)) OR f))|CHECK (a = 1 OR a = 2 OR a = 3 OR b = 4 OR b = 5 OR a >= 6 AND a <= 7 OR f)
+    i1|((a > 1) AND (a > 2) AND (a > 3) AND (a > 4) AND (a > 5) AND f)|a > 1 AND a > 2 AND a > 3 AND a > 4 AND a > 5 AND f
+    i2|((a > 1) AND ((b > 2) AND (b > 3)) AND (a > 4) AND ((b > 5) AND ((b > 6) AND f)))|a > 1 AND b > 2 AND b > 3 AND a > 4 AND b > 5 AND b > 6 AND f
+    (true AND false AND true AND (false AND true))|true AND false AND true AND false AND true
+}
+
 test pg-get-expr-prints-the-expressions-of-an-index-with-commas-and-no-other-parentheses {
     CREATE TABLE t (a int, b int, v varchar(10), s text, r regclass, n numeric, f bool, arr int[]);
     CREATE UNIQUE INDEX i ON t ((a + b), a, lower(s), (v::text), (b * 2 + 1)) WHERE s IS NOT NULL;

@@ -1579,6 +1579,8 @@ fn can_drop_arm(expr: &Expr) -> bool {
         Expr::Binary(left, Operator::And | Operator::Or, right) => {
             can_drop_arm(left) && can_drop_arm(right)
         }
+        // A group of AND or OR below the same operator.
+        Expr::Parenthesized(group) => group.iter().all(|expr| can_drop_arm(expr)),
         Expr::Unary(UnaryOperator::Not, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) => {
             can_drop_arm(arg)
         }

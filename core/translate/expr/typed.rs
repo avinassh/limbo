@@ -26,6 +26,7 @@ pub(crate) fn is_untyped_node(expr: &ast::Expr) -> bool {
         // A NULL fills a missing value, such as for a column with no DEFAULT. NULL is stored the
         // same way in every type.
         ast::Expr::Literal(ast::Literal::Null) => false,
+        group if is_bool_group(group) => false,
         ast::Expr::Binary(..)
         | ast::Expr::Unary(..)
         | ast::Expr::Between { .. }
@@ -61,6 +62,19 @@ pub(crate) fn is_untyped_node(expr: &ast::Expr) -> bool {
         | ast::Expr::IsNull(_)
         | ast::Expr::NotNull(_) => false,
     }
+}
+
+/// Whether `expr` is a group of AND or OR in parentheses. Name binding keeps the parentheses
+/// of such a group below the same operator, so that a printer can tell the group from a half
+/// of a long list (see `bind_bool_operand`). Code generation reads only the group.
+pub(crate) fn is_bool_group(expr: &ast::Expr) -> bool {
+    let ast::Expr::Parenthesized(exprs) = expr else {
+        return false;
+    };
+    matches!(
+        exprs.as_slice(),
+        [group] if matches!(**group, ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _))
+    )
 }
 
 /// Emits the bytecode of a typed node into `target_register`.

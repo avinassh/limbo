@@ -1338,6 +1338,14 @@ fn bind_and_type(
         } else {
             bind_and_type(binding, arg, scope, resolver, typing)?;
         }
+    } else if let (
+        WalkControl::Continue,
+        Expr::Binary(left, op @ (ast::Operator::And | ast::Operator::Or), right),
+    ) = (&control, &mut *expr)
+    {
+        let op = *op;
+        bind_bool_operand(binding, left, op, scope, resolver, typing)?;
+        bind_bool_operand(binding, right, op, scope, resolver, typing)?;
     } else if matches!(control, WalkControl::Continue) {
         for_each_child_mut(expr, &mut |child| {
             bind_and_type(binding, child, scope, resolver, typing)
@@ -1367,6 +1375,28 @@ fn bind_and_type(
     typing.type_node(expr, binding.tables.as_deref())?;
     // The operator is not written with a schema prefix, so `written_with_schema` is false.
     wrap_as_inlinable_call(binding, expr, None, false, scope, resolver, typing)
+}
+
+/// Binds and types an operand of AND or OR. PostgreSQL prints the BoolExpr
+/// `a AND (b AND c)` with its parentheses, because the inner BoolExpr is one
+/// argument of the outer one. A frontend can write a long list of AND as a
+/// tree of halves with no parentheses. Thus an operand in parentheses that
+/// is a group of the same operator keeps its parentheses, and a printer can
+/// tell the group from a half of a list.
+fn bind_bool_operand(
+    binding: &mut NameBinding<'_, '_, '_>,
+    operand: &mut Expr,
+    op: ast::Operator,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &StatementTypingState,
+) -> Result<()> {
+    let in_parentheses = matches!(operand, Expr::Parenthesized(exprs) if exprs.len() == 1);
+    bind_and_type(binding, operand, scope, resolver, typing)?;
+    if in_parentheses && matches!(operand, Expr::Binary(_, inner, _) if *inner == op) {
+        *operand = Expr::Parenthesized(vec![Box::new(std::mem::take(operand))]);
+    }
+    Ok(())
 }
 
 fn is_name(expr: &Expr) -> bool {

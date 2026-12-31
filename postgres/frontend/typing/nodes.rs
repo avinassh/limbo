@@ -102,6 +102,7 @@ pub(super) fn expression_returns_set(_expr: &Expr) -> bool {
 /// Port of `exprType`.
 pub(super) fn expr_type(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
     Ok(match expr {
+        Expr::Parenthesized(group) if group.len() == 1 => expr_type(cx, &group[0])?,
         Expr::Column { table, column, .. } => cx.column_type(*table, *column).ty.id.0,
         Expr::RowId { .. } => INT8OID,
         Expr::Binary(_, Operator::And | Operator::Or, _)
@@ -239,6 +240,7 @@ pub(super) fn select_common_typmod<'c, 'e>(
 /// Port of `exprCollation`. 0 when the type has none.
 pub(super) fn expr_collation(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
     Ok(match expr {
+        Expr::Parenthesized(group) if group.len() == 1 => expr_collation(cx, &group[0])?,
         Expr::Column { table, column, .. } => cx.column_type(*table, *column).collation.0,
         Expr::Binary(_, Operator::And | Operator::Or, _)
         | Expr::Unary(UnaryOperator::Not, _)
@@ -365,6 +367,8 @@ pub(super) fn for_each_child<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)
             visit(left);
             visit(right);
         }
+        // A group of AND or OR below the same operator.
+        Expr::Parenthesized(group) => group.iter().for_each(|expr| visit(expr)),
         Expr::Unary(_, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) => visit(arg),
         Expr::SubqueryResult { lhs: Some(lhs), .. } => visit(lhs),
         Expr::Typed(node) => node.for_each_child(visit),
@@ -396,6 +400,11 @@ pub(super) fn for_each_child_mut<'a>(
         Expr::Binary(left, _, right) => {
             visit(left)?;
             visit(right)?;
+        }
+        Expr::Parenthesized(group) => {
+            for expr in group.iter_mut() {
+                visit(expr)?;
+            }
         }
         Expr::Unary(_, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) => visit(arg)?,
         Expr::SubqueryResult { lhs: Some(lhs), .. } => visit(lhs)?,
