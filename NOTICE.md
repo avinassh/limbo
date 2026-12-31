@@ -27,6 +27,13 @@ This project depends on compact_str, distributed by Parker Timmerman:
 * License: licenses/ast/compact_str-mit-license.md (MIT License)
 * Homepage: https://github.com/ParkMyCar/compact_str
 
+This project depends on stacker, distributed by Alex Crichton and the rust-lang
+project, to read how much stack a thread has left:
+
+* License: licenses/ast/stacker-apache-license.md (Apache License v2.0)
+* License: licenses/ast/stacker-mit-license.md (MIT License)
+* Homepage: https://github.com/rust-lang/stacker
+
 This project depends on rustls-platform-verifier, distributed by the rustls project:
 
 * License: licenses/serverless/rust/rustls-platform-verifier-mit-license.md (MIT License)
