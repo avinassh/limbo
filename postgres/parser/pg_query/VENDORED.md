@@ -58,6 +58,14 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   `REGENERATE_PROTOBUF` is set. In pg_query, it also does this each time
   `protoc` is installed. `protobuf.rs` is in git here, so a build must not
   change it.
+- `libpg_query/src/pg_query_internal.h` adds `PG_QUERY_SQL_ENCODE_MAX_DEPTH`,
+  a limit of 640 messages for the parse tree of a SQL statement.
+  `pg_query_nodes_to_protobuf` in `pg_query_outfuncs_protobuf.c` uses it in
+  place of `PG_QUERY_PROTOBUF_MAX_DEPTH` (10,000), so a deeper tree fails in C
+  before Rust reads it. `SQL_TREE_MAX_DEPTH` in `postgres/parser/depth.rs` must
+  have the same value, and a test there fails if the change is lost. The
+  PL/pgSQL encoder and the decoder of the deparser keep the limit of 10,000.
+  Keep this change when copying `src/` again.
 - `libpg_query/Makefile`: PostgreSQL 18.7 instead of 18.6, and the patch list
   below.
 - The patches of libpg_query that are not applied:

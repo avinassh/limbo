@@ -3,6 +3,7 @@
 pub mod cmdtag;
 pub mod copy;
 mod create_function;
+mod depth;
 // The generated file has one constant per line, which rustfmt would split.
 #[rustfmt::skip]
 pub mod errcodes;
@@ -191,6 +192,9 @@ fn restore_engine_name(
 /// The error for SQL that pg_query refuses. pg_query gives only the message
 /// of PostgreSQL's error, so the SQLSTATE is 42601 unless [GRAMMAR_ERRORS] lists the message.
 fn parse_error(error: pg_query::Error) -> ParseError {
+    if let Some(error) = depth::depth_error(&error) {
+        return error;
+    }
     match error {
         pg_query::Error::Parse(message) | pg_query::Error::Scan(message) => {
             let sqlstate = GRAMMAR_ERRORS
