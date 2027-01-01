@@ -224,5 +224,10 @@ name = "condition_benchmark"
 path = "condition_benchmark.rs"
 harness = false
 
+[[bench]]
+name = "mvcc_rows_scale"
+path = "mvcc_rows_scale.rs"
+harness = false
+
 [lints]
 workspace = true
