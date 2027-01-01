@@ -3678,14 +3678,27 @@ impl PostgreSQLTranslator {
     /// An operand needs parentheses when the stored SQL would otherwise
     /// change its meaning, for example `(1+2)*3`.
     fn translate_operand(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
+        self.translate_operand_of(node, None)
+    }
+
+    /// Translates an operand. When `chain` names the operator of which the
+    /// operand is the left side, an operand with the same operator needs no
+    /// parentheses: see [continues_chain]. Then each operator of a chain such
+    /// as `a || b || c` is one level of the height, not two.
+    fn translate_operand_of(
+        &self,
+        node: &pg_query::protobuf::Node,
+        chain: Option<&ast::OperatorName>,
+    ) -> Result<ast::Expr, ParseError> {
         self.with_expr_height(|| {
             let expr = self.translate_expr_node(node)?;
-            if Self::needs_parentheses(&expr) {
-                self.add_child_level()?;
-                Ok(ast::Expr::Parenthesized(vec![Box::new(expr)]))
-            } else {
-                Ok(expr)
+            if !Self::needs_parentheses(&expr)
+                || chain.is_some_and(|name| continues_chain(&expr, name))
+            {
+                return Ok(expr);
             }
+            self.add_child_level()?;
+            Ok(ast::Expr::Parenthesized(vec![Box::new(expr)]))
         })
     }
 
@@ -4146,6 +4159,17 @@ impl PostgreSQLTranslator {
                 .map(|bound| self.translate_expr(bound))
                 .transpose()
         };
+        // Each field and each group of subscripts is a node of the tree, and the passes after
+        // the translator recurse one time for each node. The last node is the node of this
+        // call, which its caller counts. Each node below it is a level more.
+        let mut nodes = 0;
+        let mut add_node = || {
+            if nodes > 0 {
+                self.add_child_level()?;
+            }
+            nodes += 1;
+            Ok::<(), ParseError>(())
+        };
         for step in &indirection.indirection {
             match &step.node {
                 Some(Node::AIndices(item)) => indices.push(ast::SubscriptIndex {
@@ -4162,12 +4186,10 @@ impl PostgreSQLTranslator {
                             field.sval
                         )));
                     }
-                    // Each field and each group of subscripts is a level of the tree, and the
-                    // passes after the translator recurse one time for each level.
                     if !indices.is_empty() {
-                        self.add_child_level()?;
+                        add_node()?;
                     }
-                    self.add_child_level()?;
+                    add_node()?;
                     expr = unresolved(ast::Unresolved::FieldSelect {
                         base: subscripted(expr, std::mem::take(&mut indices)),
                         field: field.sval.clone(),
@@ -4186,7 +4208,7 @@ impl PostgreSQLTranslator {
             }
         }
         if !indices.is_empty() {
-            self.add_child_level()?;
+            add_node()?;
         }
         Ok(subscripted(expr, indices))
     }
@@ -4253,16 +4275,20 @@ impl PostgreSQLTranslator {
             AExprKind::AexprOp
             | AExprKind::AexprLike
             | AExprKind::AexprIlike
-            | AExprKind::AexprSimilar => Ok(unresolved(ast::Unresolved::Operator {
-                name: operator_name(&a_expr.name)?,
+            | AExprKind::AexprSimilar => {
+                let name = operator_name(&a_expr.name)?;
                 // A prefix operator has no left operand.
-                left: a_expr
+                let left = a_expr
                     .lexpr
                     .as_ref()
-                    .map(|left| self.translate_operand(left))
-                    .transpose()?,
-                right: operand(&a_expr.rexpr)?,
-            })),
+                    .map(|left| self.translate_operand_of(left, Some(&name)))
+                    .transpose()?;
+                Ok(unresolved(ast::Unresolved::Operator {
+                    name,
+                    left,
+                    right: operand(&a_expr.rexpr)?,
+                }))
+            }
             AExprKind::AexprOpAny | AExprKind::AexprOpAll => {
                 Ok(unresolved(ast::Unresolved::Quantified {
                     name: operator_name(&a_expr.name)?,
@@ -9781,6 +9807,27 @@ fn operator_name(names: &[pg_query::protobuf::Node]) -> Result<ast::OperatorName
             names.join(".")
         ))),
     }
+}
+
+/// Whether `expr`, the left operand of the operator `name`, is `a <name> b`
+/// with an operator that PostgreSQL's grammar groups from the left. Then
+/// `a <name> b <name> c` means `(a <name> b) <name> c`, and the printed SQL
+/// needs no parentheses around the operand.
+fn continues_chain(expr: &ast::Expr, name: &ast::OperatorName) -> bool {
+    let ast::Expr::Unresolved(unresolved) = expr else {
+        return false;
+    };
+    let ast::Unresolved::Operator {
+        name: left_name,
+        left: Some(_),
+        ..
+    } = unresolved.as_ref()
+    else {
+        return false;
+    };
+    // The grammar does not group the comparison operators: `a = b = c` is a
+    // syntax error.
+    left_name == name && !matches!(name.name.as_str(), "<" | ">" | "=" | "<=" | ">=" | "<>")
 }
 
 /// The name of a collation as the statement writes it, without a schema.
