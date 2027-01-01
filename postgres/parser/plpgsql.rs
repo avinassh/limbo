@@ -23,10 +23,18 @@ use crate::ParseError;
 // its hint would give the error of PostgreSQL.
 pub(crate) fn compile(sql: &str) -> Result<PLpgSqlFunction, ParseError> {
     let result = pg_query::parse_plpgsql_protobuf(sql).map_err(|error| {
+        if let Some(error) = crate::depth::depth_error(&error) {
+            return error;
+        }
         let message = match error {
             pg_query::Error::Parse(message) => message,
             other => other.to_string(),
         };
+        // Bison's "memory exhausted" has the SQLSTATE of a syntax error, also in
+        // the body of a PL/pgSQL function.
+        if message.starts_with("memory exhausted") {
+            return ParseError::syntax_error(message);
+        }
         ParseError::not_supported(format!(
             "a PL/pgSQL function that does not compile ({message})"
         ))
@@ -111,10 +119,14 @@ fn parse_expression(expr: &PLpgSqlExpr) -> Result<pg_query::ParseResult, ParseEr
         // The parse tree of a deep expression nests more deeply than its
         // decoder accepts.
         pg_query::Error::Decode(_) => crate::parse_error(error),
-        error => ParseError::internal_error(format!(
-            "the PL/pgSQL expression {:?} does not parse: {error}",
-            expr.query
-        )),
+        // The compiler parsed the expression, but its parse tree can be too
+        // deep for the stack of libpg_query.
+        error => crate::depth::depth_error(&error).unwrap_or_else(|| {
+            ParseError::internal_error(format!(
+                "the PL/pgSQL expression {:?} does not parse: {error}",
+                expr.query
+            ))
+        }),
     })
 }
 

@@ -3,6 +3,7 @@
 pub mod cmdtag;
 pub mod copy;
 mod create_function;
+mod depth;
 // The generated file has one constant per line, which rustfmt would split.
 #[rustfmt::skip]
 pub mod errcodes;
@@ -191,6 +192,9 @@ fn restore_engine_name(
 /// The error for SQL that pg_query refuses. pg_query gives only the message
 /// of PostgreSQL's error, so the SQLSTATE is 42601 unless [GRAMMAR_ERRORS] lists the message.
 fn parse_error(error: pg_query::Error) -> ParseError {
+    if let Some(error) = depth::depth_error(&error) {
+        return error;
+    }
     match error {
         pg_query::Error::Parse(message) | pg_query::Error::Scan(message) => {
             let sqlstate = GRAMMAR_ERRORS
@@ -314,7 +318,7 @@ fn first_statement(parsed: &ParseResult) -> Option<&NodeEnum> {
 /// FUNCTION do not end the statement. Text with a syntax error is an error,
 /// because PostgreSQL runs none of the statements in it.
 pub fn split_statements(sql: &str) -> Result<Vec<String>, ParseError> {
-    let parts = pg_query::split_with_parser(sql).map_err(|e| ParseError::PgQuery(e.into()))?;
+    let parts = pg_query::split_with_parser(sql).map_err(parse_error)?;
     Ok(parts
         .into_iter()
         .map(|s| s.trim().to_string())
@@ -374,29 +378,28 @@ fn sequence_name_text(parts: &[&str]) -> String {
 
 /// The unqualified type names (byte offset and name) of a CREATE TABLE, ALTER TABLE, CREATE
 /// POLICY, CREATE INDEX or CREATE DOMAIN statement. These statements store their text. Empty for
-/// other statements.
+/// other statements. Fails with the depth error when the statement is too deep for the stack.
 pub fn unqualified_type_names_of_table_statement(
     parse_result: &ParseResult,
-) -> Vec<(usize, String)> {
+) -> Result<Vec<(usize, String)>, ParseError> {
     use pg_query::protobuf::node::Node;
 
     let [raw] = parse_result.protobuf.stmts.as_slice() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let tree = match raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
-        Some(Node::CreateStmt(create)) => serde_json::to_value(create),
-        Some(Node::AlterTableStmt(alter)) => serde_json::to_value(alter),
-        Some(Node::CreatePolicyStmt(policy)) => serde_json::to_value(policy),
-        Some(Node::IndexStmt(index)) => serde_json::to_value(index),
-        Some(Node::CreateDomainStmt(domain)) => serde_json::to_value(domain),
-        _ => return Vec::new(),
-    }
-    .expect("a parse tree serializes");
+        Some(Node::CreateStmt(create)) => depth::to_json(create)?,
+        Some(Node::AlterTableStmt(alter)) => depth::to_json(alter)?,
+        Some(Node::CreatePolicyStmt(policy)) => depth::to_json(policy)?,
+        Some(Node::IndexStmt(index)) => depth::to_json(index)?,
+        Some(Node::CreateDomainStmt(domain)) => depth::to_json(domain)?,
+        _ => return Ok(Vec::new()),
+    };
     // pg_query cannot walk every node, so walk the serde tree and find each TypeName by its
     // fields.
     let mut names = Vec::new();
-    collect_unqualified_type_names(&tree, &mut names);
-    names
+    collect_unqualified_type_names(&tree, &mut names)?;
+    Ok(names)
 }
 
 /// The fields of a serialized `TypeName` node.
@@ -411,7 +414,11 @@ const TYPE_NAME_FIELDS: [&str; 8] = [
     "typmods",
 ];
 
-fn collect_unqualified_type_names(value: &serde_json::Value, names: &mut Vec<(usize, String)>) {
+fn collect_unqualified_type_names(
+    value: &serde_json::Value,
+    names: &mut Vec<(usize, String)>,
+) -> Result<(), ParseError> {
+    let _stack = depth::enter_level()?;
     match value {
         serde_json::Value::Object(object) => {
             if object.len() == TYPE_NAME_FIELDS.len()
@@ -423,15 +430,18 @@ fn collect_unqualified_type_names(value: &serde_json::Value, names: &mut Vec<(us
                     names.push(name);
                 }
             }
-            object
-                .values()
-                .for_each(|value| collect_unqualified_type_names(value, names));
+            for value in object.values() {
+                collect_unqualified_type_names(value, names)?;
+            }
         }
-        serde_json::Value::Array(values) => values
-            .iter()
-            .for_each(|value| collect_unqualified_type_names(value, names)),
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_unqualified_type_names(value, names)?;
+            }
+        }
         _ => {}
     }
+    Ok(())
 }
 
 /// The location and name of a serialized `TypeName` with one name.
