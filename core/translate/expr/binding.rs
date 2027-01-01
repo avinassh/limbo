@@ -4674,9 +4674,21 @@ fn bind_subquery(
         }
         _ => unreachable!("only subquery expressions are bound here"),
     };
-    // Equal scalar subqueries of one clause share one evaluation. `ARRAY(SELECT x FROM u)` shares
-    // none, because its value differs from `(SELECT x FROM u)`.
-    let same_query = if lhs.is_none() && !is_exists && !is_array {
+    // The aggregate rewrite of equal scalar subqueries of one clause can be
+    // shared. To find them, the cache keeps a copy of each subquery. A dialect
+    // can skip the cache, because a copy of a subquery also copies each query
+    // nested in it, and the copy recurses for each level. `ARRAY(SELECT x FROM u)`
+    // also skips it: its value differs from `(SELECT x FROM u)`.
+    let same_query = if lhs.is_none()
+        && !is_exists
+        && !is_array
+        && resolver
+            .catalog
+            .dialect
+            .facts()
+            .queries
+            .reuse_equal_scalar_subquery_aggregate_rewrites
+    {
         let first = &query.first_scalar_subqueries;
         let found = first
             .borrow()
