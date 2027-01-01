@@ -20,7 +20,7 @@ pub(crate) struct TraceGuard {
 #[cfg(feature = "stacker")]
 impl TraceGuard {
     fn emit(&self, phase: &'static str) {
-        if std::env::var_os("TURSO_TRACE_STACK").is_none() {
+        if !tracing_is_on() {
             return;
         }
 
@@ -64,7 +64,7 @@ pub(crate) fn trace_scope_with_detail(label: &'static str, detail: &'static str)
 
 #[cfg(feature = "stacker")]
 pub(crate) fn trace_remaining(label: &'static str) {
-    if std::env::var_os("TURSO_TRACE_STACK").is_none() {
+    if !tracing_is_on() {
         return;
     }
 
@@ -75,6 +75,15 @@ pub(crate) fn trace_remaining(label: &'static str) {
         remaining_stack = stacker::remaining_stack(),
         "stacker remaining stack"
     );
+}
+
+/// Whether `TURSO_TRACE_STACK` is set. The guards of the planner call this for
+/// each level of a statement, and a read of the environment takes a lock and
+/// copies the value, so the process reads the variable only once.
+#[cfg(feature = "stacker")]
+fn tracing_is_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TURSO_TRACE_STACK").is_some())
 }
 
 #[cfg(not(feature = "stacker"))]
