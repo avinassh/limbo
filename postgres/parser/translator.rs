@@ -14,7 +14,7 @@ use crate::errcodes::{
 };
 use crate::names::{extract_key_columns, is_pg_catalog, schema_qualifier, strip_mangled_prefix};
 use crate::pg_query;
-use crate::policy_condition::written_condition;
+use crate::policy_condition::{deparse_expr, written_condition};
 use crate::ParseError;
 use pg_query::protobuf::JoinType as PgJoinType;
 use pg_query::{NodeRef, ParseResult};
@@ -205,7 +205,7 @@ impl PostgreSQLTranslator {
     /// Translate a PostgreSQL parse result into Turso's format.
     /// For statements that may generate prerequisites (e.g., serial columns),
     /// use `translate_with_prereqs` instead.
-    pub fn translate(&self, parse_result: &ParseResult) -> Result<ast::Stmt, ParseError> {
+    pub fn translate(&self, parse_result: ParseResult) -> Result<ast::Stmt, ParseError> {
         let translated = self.translate_with_prereqs(parse_result)?;
         let ast::Cmd::Stmt(stmt) = translated.cmd else {
             return Err(ParseError::sqlstate(
@@ -218,25 +218,37 @@ impl PostgreSQLTranslator {
 
     /// Translate a PostgreSQL parse result, returning both the main command
     /// and any prerequisite statements (e.g., implicit CREATE SEQUENCE for serial columns).
+    /// The translation takes the parse result, because a statement can change parts of its
+    /// tree in place. A copy of a deep tree could use all of the stack.
     pub fn translate_with_prereqs(
         &self,
-        parse_result: &ParseResult,
+        parse_result: ParseResult,
     ) -> Result<TranslateResult, ParseError> {
-        let nodes = parse_result.protobuf.nodes();
-        let Some(node) = nodes.first() else {
+        use pg_query::NodeEnum;
+
+        let node = parse_result
+            .protobuf
+            .stmts
+            .into_iter()
+            .next()
+            .and_then(|statement| statement.stmt)
+            .and_then(|statement| statement.node);
+        let Some(node) = node else {
             return Err(ParseError::sqlstate(
                 ERRCODE_FEATURE_NOT_SUPPORTED,
                 "No statements found".to_string(),
             ));
         };
-        // CREATE TABLE is special: serial columns generate prerequisite CREATE SEQUENCE stmts
-        if let NodeRef::CreateStmt(create) = &node.0 {
-            return self.translate_create_table_with_prereqs(create);
-        }
-
-        let cmd = match node.0 {
-            NodeRef::ExplainStmt(explain) => self.translate_explain(explain)?,
-            node => ast::Cmd::Stmt(self.translate_node(node)?),
+        let cmd = match node {
+            // CREATE TABLE is special: serial columns generate prerequisite CREATE SEQUENCE stmts
+            NodeEnum::CreateStmt(create) => {
+                return self.translate_create_table_with_prereqs(create)
+            }
+            NodeEnum::CreatePolicyStmt(policy) => {
+                ast::Cmd::Stmt(self.translate_create_policy(*policy)?)
+            }
+            NodeEnum::ExplainStmt(explain) => self.translate_explain(&explain)?,
+            node => ast::Cmd::Stmt(self.translate_node(node.to_ref())?),
         };
 
         Ok(TranslateResult {
@@ -309,7 +321,6 @@ impl PostgreSQLTranslator {
                 ))
             }
             NodeRef::CreateRoleStmt(role) => translate_create_role(role)?,
-            NodeRef::CreatePolicyStmt(policy) => self.translate_create_policy(policy)?,
             NodeRef::GrantRoleStmt(grant) => translate_grant_role(grant)?,
             NodeRef::DropRoleStmt(drop) => ast::Stmt::DropRole {
                 if_exists: drop.missing_ok,
@@ -658,18 +669,12 @@ impl PostgreSQLTranslator {
     /// whatever `search_path` is later.
     fn translate_create_table_with_prereqs(
         &self,
-        create: &pg_query::protobuf::CreateStmt,
+        mut create: pg_query::protobuf::CreateStmt,
     ) -> Result<TranslateResult, ParseError> {
-        let merged;
-        let create = if self.merges_unique_with_primary_key {
-            let mut copy = create.clone();
-            crate::stored_table::merge_unique_with_primary_key(&mut copy);
-            merged = copy;
-            &merged
-        } else {
-            create
-        };
-        let (stmt, serial_sequences) = self.translate_create_table(create)?;
+        if self.merges_unique_with_primary_key {
+            crate::stored_table::merge_unique_with_primary_key(&mut create);
+        }
+        let (stmt, serial_sequences) = self.translate_create_table(&create)?;
         let ast::Stmt::CreateTable { tbl_name, .. } = &stmt else {
             unreachable!("translate_create_table returns a CREATE TABLE statement");
         };
@@ -1288,7 +1293,7 @@ impl PostgreSQLTranslator {
 
     fn translate_create_policy(
         &self,
-        policy: &pg_query::protobuf::CreatePolicyStmt,
+        mut policy: pg_query::protobuf::CreatePolicyStmt,
     ) -> Result<ast::Stmt, ParseError> {
         let table = policy
             .table
@@ -1306,19 +1311,18 @@ impl PostgreSQLTranslator {
                 )))
             }
         };
-        let applied = |condition: &pg_query::protobuf::Node| {
-            let mut condition = condition.clone();
-            crate::policy_condition::applied_condition(&mut condition)?;
-            self.translate_expr(&condition).map(Box::new)
-        };
-        let using_expr = policy.qual.as_deref().map(applied).transpose()?;
-        let check_expr = policy.with_check.as_deref().map(applied).transpose()?;
-        let using_sql = policy.qual.as_deref().map(written_condition).transpose()?;
-        let check_sql = policy
-            .with_check
-            .as_deref()
-            .map(written_condition)
-            .transpose()?;
+        let mut qual = policy.qual.take().map(|qual| *qual);
+        let mut with_check = policy.with_check.take().map(|check| *check);
+        // The applied condition comes from the text that pg_query prints, as when a load of
+        // the schema reads the stored text. Thus the tree of the statement stays as written
+        // for written_condition, and nothing copies it.
+        let using_text = qual.as_mut().map(deparse_expr).transpose()?;
+        let check_text = with_check.as_mut().map(deparse_expr).transpose()?;
+        let applied = |text: &String| self.translate_policy_condition(text).map(Box::new);
+        let using_expr = using_text.as_ref().map(applied).transpose()?;
+        let check_expr = check_text.as_ref().map(applied).transpose()?;
+        let using_sql = qual.map(written_condition).transpose()?;
+        let check_sql = with_check.map(written_condition).transpose()?;
         Ok(ast::Stmt::CreatePolicy(Box::new(ast::CreatePolicy {
             policy_name: ast::Name::exact(policy.policy_name.clone()),
             tbl_name: self.qualified_name_from_range_var(table)?,
@@ -2105,7 +2109,7 @@ impl PostgreSQLTranslator {
         &self,
         expr: &pg_query::protobuf::Node,
     ) -> Result<ast::Expr, ParseError> {
-        crate::type_stmt::refuse_outside_query(&mut expr.clone(), "DEFAULT expression", |_| {
+        crate::type_stmt::refuse_outside_query(expr, "DEFAULT expression", |_| {
             Some(crate::type_stmt::column_in_default())
         })?;
         self.translate_expr(expr)
@@ -6873,11 +6877,11 @@ fn validate_generated_columns<'a>(
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::ConstrType;
 
-    let constraints_of = |col: &'_ pg_query::protobuf::ColumnDef| {
+    let constraints_of = |col: &'a pg_query::protobuf::ColumnDef| {
         col.constraints
             .iter()
             .filter_map(|c| match &c.node {
-                Some(Node::Constraint(c)) => Some(c.as_ref().clone()),
+                Some(Node::Constraint(c)) => Some(c.as_ref()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -6905,13 +6909,13 @@ fn validate_generated_columns<'a>(
         match &elt.node {
             Some(Node::ColumnDef(col)) => {
                 table.columns.push(col.colname.as_str());
-                if constraints_of(col).iter().any(is_generated) {
+                if constraints_of(col).into_iter().any(is_generated) {
                     table.generated_columns.push(col.colname.as_str());
                 }
             }
             Some(Node::Constraint(c)) => {
                 if ConstrType::try_from(c.contype) == Ok(ConstrType::ConstrForeign) {
-                    table_foreign_keys.push(c.as_ref().clone());
+                    table_foreign_keys.push(c.as_ref());
                 }
             }
             _ => table.has_all_columns = false,
@@ -7875,15 +7879,16 @@ pub struct PgDropSchemaStmt {
 
 /// Try to extract a CREATE SCHEMA statement from pg_query parse output.
 fn try_extract_create_schema(
-    parse_result: &ParseResult,
+    parse_result: &mut ParseResult,
 ) -> Result<Option<PgCreateSchemaStmt>, ParseError> {
-    use pg_query::NodeRef;
+    use pg_query::NodeEnum;
 
-    let nodes = parse_result.protobuf.nodes();
-    if nodes.is_empty() {
-        return Ok(None);
-    }
-    let NodeRef::CreateSchemaStmt(cs) = &nodes[0].0 else {
+    let statement = parse_result
+        .protobuf
+        .stmts
+        .first_mut()
+        .and_then(|statement| statement.stmt.as_mut()?.node.as_mut());
+    let Some(NodeEnum::CreateSchemaStmt(cs)) = statement else {
         return Ok(None);
     };
     if cs.authrole.is_some() {
@@ -7892,7 +7897,8 @@ fn try_extract_create_schema(
     Ok(Some(PgCreateSchemaStmt {
         if_not_exists: cs.if_not_exists,
         name: cs.schemaname.clone(),
-        elements: create_schema_elements(&cs.schema_elts, &cs.schemaname)?,
+        // A copy of a deep element could use all of the stack.
+        elements: create_schema_elements(std::mem::take(&mut cs.schema_elts), &cs.schemaname)?,
     }))
 }
 
@@ -7902,17 +7908,16 @@ fn try_extract_create_schema(
 /// and the statements run grouped by kind, so that a view can come before
 /// the table it reads.
 fn create_schema_elements(
-    elements: &[pg_query::protobuf::Node],
+    elements: Vec<pg_query::protobuf::Node>,
     schema: &str,
 ) -> Result<Vec<String>, ParseError> {
     use pg_query::NodeEnum;
 
     let mut elements = elements
-        .iter()
+        .into_iter()
         .map(|element| {
             let mut element = element
                 .node
-                .clone()
                 .expect("CREATE SCHEMA elements are statements");
             let (order, relation) = match &mut element {
                 NodeEnum::CreateSeqStmt(stmt) => (0, stmt.sequence.as_mut()),
@@ -7933,8 +7938,7 @@ fn create_schema_elements(
                         )));
                 }
             }
-            let sql = element
-                .deparse(pg_query::DeparseOptions::default())
+            let sql = crate::policy_condition::deparse_statement(element)
                 .map_err(|e| ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED, e.to_string()))?;
             Ok((order, sql))
         })
@@ -9838,11 +9842,33 @@ fn function_call_is_decorated(func_call: &pg_query::protobuf::FuncCall) -> bool 
 }
 
 /// The one expression of `source`, a SELECT with one expression and no other clause.
+/// The expression of `source` when it is one SELECT of one expression, moved out of the
+/// parse tree. A copy of a deep tree could use all of the stack.
 fn selected_value(source: &str) -> Result<pg_query::protobuf::Node, ParseError> {
+    use pg_query::protobuf::node::Node;
+
     let parse_result = crate::parse(source)?;
-    one_selected_value(&parse_result).cloned().ok_or_else(|| {
-        ParseError::not_supported("a function body that is not one SELECT of one expression")
-    })
+    if one_selected_value(&parse_result).is_none() {
+        return Err(ParseError::not_supported(
+            "a function body that is not one SELECT of one expression",
+        ));
+    }
+    let value = parse_result
+        .protobuf
+        .stmts
+        .into_iter()
+        .next()
+        .and_then(|statement| statement.stmt?.node)
+        .and_then(|statement| match statement {
+            Node::SelectStmt(select) => select.target_list.into_iter().next()?.node,
+            _ => None,
+        })
+        .and_then(|target| match target {
+            Node::ResTarget(target) => target.val,
+            _ => None,
+        })
+        .expect("one_selected_value found the value");
+    Ok(*value)
 }
 
 /// The expression of `parse_result` when it is one SELECT of one expression,
@@ -9945,7 +9971,7 @@ mod tests {
     fn create_sequence_as_type_bounds_the_range() {
         let bounds = |sql: &str| {
             let stmt = PostgreSQLTranslator::new()
-                .translate(&crate::parse(sql).unwrap())
+                .translate(crate::parse(sql).unwrap())
                 .unwrap();
             let ast::Stmt::CreateSequence {
                 min_value,
@@ -9974,7 +10000,7 @@ mod tests {
             (None, Some(i64::MAX))
         );
         let err = PostgreSQLTranslator::new()
-            .translate(&crate::parse("CREATE SEQUENCE s AS smallint MAXVALUE 100000").unwrap())
+            .translate(crate::parse("CREATE SEQUENCE s AS smallint MAXVALUE 100000").unwrap())
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -9982,7 +10008,7 @@ mod tests {
             "MAXVALUE (100000) is out of range for sequence data type smallint"
         );
         let err = PostgreSQLTranslator::new()
-            .translate(&crate::parse("CREATE SEQUENCE s AS numeric").unwrap())
+            .translate(crate::parse("CREATE SEQUENCE s AS numeric").unwrap())
             .unwrap_err()
             .to_string();
         assert_eq!(err, "sequence type must be smallint, integer, or bigint");
@@ -9992,7 +10018,7 @@ mod tests {
     fn from_column_alias_lists_rename_columns() {
         let translate = |sql: &str| {
             PostgreSQLTranslator::new()
-                .translate(&crate::parse(sql).unwrap())
+                .translate(crate::parse(sql).unwrap())
                 .map(|stmt| stmt.to_string())
         };
         for (sql, expected) in [
@@ -10022,7 +10048,7 @@ mod tests {
     #[test]
     fn create_index_keeps_table_schema() {
         let parsed = crate::parse("CREATE INDEX i ON s.t (a)").unwrap();
-        let stmt = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+        let stmt = PostgreSQLTranslator::new().translate(parsed).unwrap();
         let ast::Stmt::CreateIndex { idx_name, .. } = stmt else {
             panic!("expected CREATE INDEX, got {stmt:?}");
         };
@@ -10035,7 +10061,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "CREATE TABLE t(f1 varchar(4))";
         let parse_result = crate::parse(sql).unwrap();
-        let stmt = translator.translate(&parse_result).unwrap();
+        let stmt = translator.translate(parse_result).unwrap();
         if let ast::Stmt::CreateTable { body, .. } = &stmt {
             if let ast::CreateTableBody::ColumnsAndConstraints { columns, .. } = body {
                 let col = &columns[0];
@@ -10059,7 +10085,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "CREATE TABLE t(f1 numeric(10, 2))";
         let parse_result = crate::parse(sql).unwrap();
-        let stmt = translator.translate(&parse_result).unwrap();
+        let stmt = translator.translate(parse_result).unwrap();
         if let ast::Stmt::CreateTable { body, .. } = &stmt {
             if let ast::CreateTableBody::ColumnsAndConstraints { columns, .. } = body {
                 let col = &columns[0];
@@ -10083,7 +10109,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT +42";
         let parse_result = crate::parse(sql).unwrap();
-        let stmt = translator.translate(&parse_result).unwrap();
+        let stmt = translator.translate(parse_result).unwrap();
         assert!(matches!(stmt, ast::Stmt::Select(_)));
     }
 
@@ -10092,7 +10118,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT -42";
         let parse_result = crate::parse(sql).unwrap();
-        let stmt = translator.translate(&parse_result).unwrap();
+        let stmt = translator.translate(parse_result).unwrap();
         assert!(matches!(stmt, ast::Stmt::Select(_)));
     }
 
@@ -10101,7 +10127,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM users WHERE id = 1";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result);
+        let translated = translator.translate(parse_result);
 
         assert!(translated.is_ok());
 
@@ -10136,7 +10162,7 @@ mod tests {
         // Test pg_tables passes through as a virtual table (not mapped to sqlite_master)
         let sql = "SELECT * FROM pg_tables";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result).unwrap();
+        let translated = translator.translate(parse_result).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { from, .. } = &select.body.select {
@@ -10162,7 +10188,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM sqlite_master";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result);
+        let translated = translator.translate(parse_result);
         assert!(translated.is_ok());
 
         if let Ok(ast::Stmt::Select(select)) = translated {
@@ -10200,7 +10226,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT id, name FROM users";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result);
+        let translated = translator.translate(parse_result);
         assert!(translated.is_ok());
 
         if let Ok(ast::Stmt::Select(select)) = translated {
@@ -10251,7 +10277,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT users.id, t.name FROM users t";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result);
+        let translated = translator.translate(parse_result);
         assert!(translated.is_ok());
 
         if let Ok(ast::Stmt::Select(select)) = translated {
@@ -10304,7 +10330,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM users WHERE id = 1";
         let parse_result = crate::parse(sql).unwrap();
-        let ast::Stmt::Select(select) = translator.translate(&parse_result).unwrap() else {
+        let ast::Stmt::Select(select) = translator.translate(parse_result).unwrap() else {
             panic!("Expected select query");
         };
         let ast::OneSelect::Select {
@@ -10351,7 +10377,7 @@ mod tests {
         for (sql, description) in test_cases {
             println!("Testing: {description}");
             let parse_result = crate::parse(sql).unwrap();
-            let translated = translator.translate(&parse_result);
+            let translated = translator.translate(parse_result);
             assert!(
                 translated.is_ok(),
                 "Failed to translate: {sql} ({description})"
@@ -10374,7 +10400,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM users WHERE age > 18 AND name = 'John'";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result);
+        let translated = translator.translate(parse_result);
         assert!(translated.is_ok());
 
         if let Ok(ast::Stmt::Select(select)) = translated {
@@ -10396,7 +10422,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM users WHERE age > 18 OR name = 'John'";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result);
+        let translated = translator.translate(parse_result);
         assert!(translated.is_ok());
 
         if let Ok(ast::Stmt::Select(select)) = translated {
@@ -10418,7 +10444,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM users WHERE type IN ('admin', 'user', 'guest')";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result);
+        let translated = translator.translate(parse_result);
         assert!(translated.is_ok());
 
         if let Ok(ast::Stmt::Select(select)) = translated {
@@ -10485,7 +10511,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT age, COUNT(*) FROM users GROUP BY age";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result).unwrap();
+        let translated = translator.translate(parse_result).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { group_by, .. } = &select.body.select {
@@ -10505,7 +10531,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT age, COUNT(*) FROM users GROUP BY age HAVING COUNT(*) > 1";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result).unwrap();
+        let translated = translator.translate(parse_result).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { group_by, .. } = &select.body.select {
@@ -10525,7 +10551,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT DISTINCT name FROM users";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result).unwrap();
+        let translated = translator.translate(parse_result).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { distinctness, .. } = &select.body.select {
@@ -10546,7 +10572,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM users LIMIT 10 OFFSET 5";
         let parse_result = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parse_result).unwrap();
+        let translated = translator.translate(parse_result).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             let limit = select.limit.as_ref().expect("Should have LIMIT");
@@ -10562,7 +10588,7 @@ mod tests {
 
         let begin = crate::parse("BEGIN").unwrap();
         assert!(matches!(
-            translator.translate(&begin).unwrap(),
+            translator.translate(begin).unwrap(),
             ast::Stmt::Begin {
                 typ: Some(ast::TransactionType::Concurrent),
                 ..
@@ -10571,13 +10597,13 @@ mod tests {
 
         let commit = crate::parse("COMMIT").unwrap();
         assert!(matches!(
-            translator.translate(&commit).unwrap(),
+            translator.translate(commit).unwrap(),
             ast::Stmt::Commit { .. }
         ));
 
         let rollback = crate::parse("ROLLBACK").unwrap();
         assert!(matches!(
-            translator.translate(&rollback).unwrap(),
+            translator.translate(rollback).unwrap(),
             ast::Stmt::Rollback { .. }
         ));
     }
@@ -10588,7 +10614,7 @@ mod tests {
 
         let sql = "DROP TABLE users";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
         if let ast::Stmt::DropTable {
             if_exists,
             tbl_name,
@@ -10602,7 +10628,7 @@ mod tests {
 
         let sql = "DROP TABLE IF EXISTS users";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
         if let ast::Stmt::DropTable { if_exists, .. } = translated {
             assert!(if_exists);
         } else {
@@ -10615,7 +10641,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "INSERT INTO users (id, name) VALUES (1, 'Alice') ON CONFLICT (id) DO NOTHING";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Insert { body, .. } = translated {
             if let ast::InsertBody::Select(_, upsert) = body {
@@ -10636,7 +10662,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "INSERT INTO users (id, name) VALUES (1, 'Alice') ON CONFLICT (id) DO UPDATE SET name = 'Bob'";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Insert { body, .. } = translated {
             if let ast::InsertBody::Select(_, upsert) = body {
@@ -10660,7 +10686,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "INSERT INTO users (name) VALUES ('Alice') RETURNING id, name";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Insert { returning, .. } = translated {
             assert_eq!(returning.len(), 2);
@@ -10674,7 +10700,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "UPDATE users SET name = 'Bob' WHERE id = 1 RETURNING *";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Update(update) = translated {
             assert_eq!(update.returning.len(), 1);
@@ -10689,7 +10715,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "DELETE FROM users WHERE id = 1 RETURNING id, name";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Delete { returning, .. } = translated {
             assert_eq!(returning.len(), 2);
@@ -10703,7 +10729,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "INSERT INTO users (id, name, age) VALUES ($1, $2, $3)";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Insert {
             tbl_name,
@@ -10735,7 +10761,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM users WHERE age > $1 AND name = $2";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         // Should translate successfully without errors
         assert!(matches!(translated, ast::Stmt::Select(_)));
@@ -10746,7 +10772,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "UPDATE users SET age = $1 WHERE id = $2";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         assert!(matches!(translated, ast::Stmt::Update { .. }));
     }
@@ -10756,7 +10782,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "DELETE FROM users WHERE id = $1";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         assert!(matches!(translated, ast::Stmt::Delete { .. }));
     }
@@ -10767,7 +10793,7 @@ mod tests {
         // Drizzle generates DEFAULT for columns with default values
         let sql = "INSERT INTO users (id, name, verified, jsonb) VALUES ($1, $2, default, default)";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Insert { columns, body, .. } = translated {
             // DEFAULT columns should be stripped
@@ -10793,7 +10819,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "INSERT INTO t (a, b, c) VALUES ($1, default, $2), ($3, default, $4)";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Insert { columns, body, .. } = translated {
             assert_eq!(columns.len(), 2, "column b should be stripped");
@@ -10818,7 +10844,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "WITH sq AS (SELECT 1 AS val) SELECT val FROM sq";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             assert!(select.with.is_some(), "WITH clause should be present");
@@ -10835,7 +10861,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "WITH a AS (SELECT 1 AS x), b AS (SELECT 2 AS y) SELECT x, y FROM a, b";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             let with = select.with.unwrap();
@@ -10853,7 +10879,7 @@ mod tests {
         let sql =
             r#"SELECT name FROM users WHERE EXISTS (SELECT 1 FROM users WHERE name = 'Alice')"#;
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             let one_select = &select.body.select;
@@ -10894,7 +10920,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT name FROM users WHERE id IN (SELECT user_id FROM orders)";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             let one_select = &select.body.select;
@@ -10930,7 +10956,7 @@ mod tests {
             ),
         ] {
             let parsed = crate::parse(sql).unwrap();
-            let translated = translator.translate(&parsed).unwrap();
+            let translated = translator.translate(parsed).unwrap();
             assert_eq!(translated.to_string(), expected);
         }
     }
@@ -10953,7 +10979,7 @@ mod tests {
             ),
         ] {
             let parsed = crate::parse(sql).unwrap();
-            let translated = translator.translate(&parsed).unwrap();
+            let translated = translator.translate(parsed).unwrap();
             assert_eq!(translated.to_string(), expected);
         }
     }
@@ -10967,7 +10993,7 @@ mod tests {
             "SELECT * FROM a, b JOIN c ON true RIGHT JOIN d ON true",
         ] {
             let parsed = crate::parse(sql).unwrap();
-            let err = translator.translate(&parsed).unwrap_err();
+            let err = translator.translate(parsed).unwrap_err();
             assert_eq!(
                 err.to_string(),
                 "RIGHT and FULL joins after a comma in FROM are not supported",
@@ -10981,7 +11007,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = r#"SELECT c.name, sq.cnt FROM cities c LEFT JOIN (SELECT city_id, count(*) as cnt FROM users GROUP BY city_id) sq ON c.id = sq.city_id"#;
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             let one_select = &select.body.select;
@@ -11009,7 +11035,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM users OFFSET 5";
         let parsed = crate::parse(sql).unwrap();
-        let ast::Stmt::Select(select) = translator.translate(&parsed).unwrap() else {
+        let ast::Stmt::Select(select) = translator.translate(parsed).unwrap() else {
             panic!("Expected Select");
         };
         // OFFSET without LIMIT has a NULL count, which means no limit.
@@ -11029,7 +11055,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM users WHERE age BETWEEN 18 AND 65";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
@@ -11049,7 +11075,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM t WHERE x NOT BETWEEN 1 AND 10";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
@@ -11064,7 +11090,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM t WHERE a IS DISTINCT FROM b";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
@@ -11082,7 +11108,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT * FROM t WHERE a IS NOT DISTINCT FROM b";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
@@ -11097,7 +11123,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "DROP VIEW IF EXISTS my_view";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         assert!(
             matches!(
@@ -11117,7 +11143,7 @@ mod tests {
 
         let sql = "SAVEPOINT sp1";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
         if let ast::Stmt::Savepoint { name } = &translated {
             assert_eq!(name.as_str(), "sp1");
         } else {
@@ -11126,7 +11152,7 @@ mod tests {
 
         let sql = "RELEASE SAVEPOINT sp1";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
         if let ast::Stmt::Release { name } = &translated {
             assert_eq!(name.as_str(), "sp1");
         } else {
@@ -11135,7 +11161,7 @@ mod tests {
 
         let sql = "ROLLBACK TO SAVEPOINT sp1";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
         if let ast::Stmt::Rollback { savepoint_name, .. } = &translated {
             assert_eq!(savepoint_name.as_ref().unwrap().as_str(), "sp1");
         } else {
@@ -11148,7 +11174,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "TRUNCATE TABLE users";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Delete {
             tbl_name,
@@ -11170,7 +11196,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM test";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         let ast::Stmt::Select(select) = translated else {
             panic!("expected select statement");
@@ -11205,7 +11231,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT array_agg(x ORDER BY y) FROM test";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         let ast::Stmt::Select(select) = translated else {
             panic!("expected select statement");
@@ -11240,7 +11266,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT string_agg(name, ', ') FROM users";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { columns, .. } = &select.body.select {
@@ -11264,7 +11290,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT concat(a, b, c) FROM t";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { columns, .. } = &select.body.select {
@@ -11289,7 +11315,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT now()";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { columns, .. } = &select.body.select {
@@ -11313,7 +11339,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT char_length(name) FROM t";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { columns, .. } = &select.body.select {
@@ -11335,7 +11361,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT gen_random_uuid()";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { columns, .. } = &select.body.select {
@@ -11362,7 +11388,7 @@ mod tests {
     fn where_clause_of(sql: &str) -> ast::Expr {
         let translator = PostgreSQLTranslator::new();
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
         let ast::Stmt::Select(select) = translated else {
             panic!("Expected Select statement");
         };
@@ -11379,7 +11405,7 @@ mod tests {
     fn explain_translates_to_the_query_plan_of_the_engine() {
         let translator = PostgreSQLTranslator::new();
         let parsed = crate::parse("EXPLAIN SELECT 1").unwrap();
-        let translated = translator.translate_with_prereqs(&parsed).unwrap();
+        let translated = translator.translate_with_prereqs(parsed).unwrap();
         assert!(matches!(translated.cmd, ast::Cmd::ExplainQueryPlan { .. }));
     }
 
@@ -11393,7 +11419,7 @@ mod tests {
             "EXPLAIN (FORMAT JSON) SELECT 1",
         ] {
             let parsed = crate::parse(sql).unwrap();
-            let err = translator.translate_with_prereqs(&parsed).unwrap_err();
+            let err = translator.translate_with_prereqs(parsed).unwrap_err();
             assert_eq!(
                 err.to_string(),
                 "EXPLAIN with options is not supported",
@@ -11407,7 +11433,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "CREATE MATERIALIZED VIEW totals AS SELECT 1";
         let parsed = crate::parse(sql).unwrap();
-        let error = translator.translate(&parsed).unwrap_err();
+        let error = translator.translate(parsed).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -11421,7 +11447,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "DROP MATERIALIZED VIEW my_view";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         match translated {
             ast::Stmt::DropView {
@@ -11454,7 +11480,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT SUM(x) OVER w FROM t WINDOW w AS (PARTITION BY y)";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select {
@@ -11525,7 +11551,7 @@ mod tests {
 
         for (sql, expected_nulls) in cases {
             let parsed = crate::parse(sql).unwrap();
-            let translated = translator.translate(&parsed).unwrap();
+            let translated = translator.translate(parsed).unwrap();
             let ast::Stmt::CreateIndex { columns, .. } = translated else {
                 panic!("expected CREATE INDEX statement for {sql}");
             };
@@ -11568,7 +11594,7 @@ mod tests {
 
         for (sql, expected_nulls) in cases {
             let parsed = crate::parse(sql).unwrap();
-            let translated = translator.translate(&parsed).unwrap();
+            let translated = translator.translate(parsed).unwrap();
             let ast::Stmt::Select(select) = translated else {
                 panic!("expected Select statement for {sql}");
             };
@@ -11582,7 +11608,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT a FROM t1 UNION SELECT a FROM t2 ORDER BY a NULLS LAST";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         let ast::Stmt::Select(select) = translated else {
             panic!("expected Select statement");
@@ -11597,7 +11623,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "VALUES (1), (NULL), (2) ORDER BY 1 NULLS LAST";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         let ast::Stmt::Select(select) = translated else {
             panic!("expected Select statement");
@@ -11616,7 +11642,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT ROW_NUMBER() OVER (ORDER BY salary NULLS LAST) FROM t";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         let ast::Stmt::Select(select) = translated else {
             panic!("expected Select statement");
@@ -11646,7 +11672,7 @@ mod tests {
         let sql =
             "SELECT ROW_NUMBER() OVER w FROM t WINDOW w AS (PARTITION BY dept ORDER BY salary)";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { window_clause, .. } = &select.body.select {
@@ -11664,7 +11690,7 @@ mod tests {
         let sql = "SELECT SUM(x) OVER w1, AVG(x) OVER w2 FROM t \
                    WINDOW w1 AS (PARTITION BY a), w2 AS (ORDER BY b)";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { window_clause, .. } = &select.body.select {
@@ -11685,7 +11711,7 @@ mod tests {
         let sql = "SELECT SUM(x) OVER w FROM t \
                    WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { window_clause, .. } = &select.body.select {
@@ -11704,7 +11730,7 @@ mod tests {
         let sql = "SELECT SUM(x) OVER w2 FROM t \
                    WINDOW w1 AS (PARTITION BY dept), w2 AS (w1 ORDER BY salary)";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { window_clause, .. } = &select.body.select {
@@ -11726,7 +11752,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT COUNT(*) OVER w FROM t WINDOW w AS ()";
         let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
+        let translated = translator.translate(parsed).unwrap();
 
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { window_clause, .. } = &select.body.select {
@@ -11748,7 +11774,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "COPY users FROM '/path/to/file.tsv'";
         let parsed = crate::parse(sql).unwrap();
-        let err = translator.translate(&parsed).unwrap_err();
+        let err = translator.translate(parsed).unwrap_err();
         assert!(err
             .to_string()
             .contains("COPY is handled at the postgres frontend layer"));
@@ -11760,8 +11786,8 @@ mod tests {
             ("CREATE SCHEMA AUTHORIZATION bob", "AUTHORIZATION"),
             ("CREATE SCHEMA s AUTHORIZATION bob", "AUTHORIZATION"),
         ] {
-            let parsed = crate::parse(sql).unwrap();
-            let err = try_extract_create_schema(&parsed)
+            let mut parsed = crate::parse(sql).unwrap();
+            let err = try_extract_create_schema(&mut parsed)
                 .expect_err(sql)
                 .to_string();
             assert!(
@@ -11772,8 +11798,8 @@ mod tests {
         let parsed = crate::parse("DROP SCHEMA a, b").unwrap();
         assert!(try_extract_drop_schema(&parsed).is_none());
         assert_not_supported("DROP SCHEMA a, b", "several objects");
-        let parsed = crate::parse("CREATE SCHEMA IF NOT EXISTS s").unwrap();
-        assert!(try_extract_create_schema(&parsed).unwrap().is_some());
+        let mut parsed = crate::parse("CREATE SCHEMA IF NOT EXISTS s").unwrap();
+        assert!(try_extract_create_schema(&mut parsed).unwrap().is_some());
     }
 
     #[test]
@@ -11985,7 +12011,7 @@ mod tests {
         let translator = PostgreSQLTranslator::new();
         let sql = "CREATE SEQUENCE cyc_seq MINVALUE 1 MAXVALUE 3 CYCLE";
         let parse_result = crate::parse(sql).unwrap();
-        let stmt = translator.translate(&parse_result).unwrap();
+        let stmt = translator.translate(parse_result).unwrap();
         match stmt {
             ast::Stmt::CreateSequence { cycle, .. } => {
                 assert!(cycle, "CYCLE should be true");
@@ -12002,7 +12028,7 @@ mod tests {
         ) CYCLE dst SET is_cycle USING path
         SELECT * FROM walk";
         let parse_result = crate::parse(sql).unwrap();
-        let err = translator.translate(&parse_result).unwrap_err();
+        let err = translator.translate(parse_result).unwrap_err();
         assert!(
             err.to_string().contains("CYCLE clause"),
             "expected CYCLE clause rejection, got: {err}"
@@ -12017,7 +12043,7 @@ mod tests {
         ) SEARCH DEPTH FIRST BY dst SET ordercol
         SELECT * FROM walk";
         let parse_result = crate::parse(sql).unwrap();
-        let err = translator.translate(&parse_result).unwrap_err();
+        let err = translator.translate(parse_result).unwrap_err();
         assert!(
             err.to_string().contains("SEARCH clause"),
             "expected SEARCH clause rejection, got: {err}"
@@ -12031,7 +12057,7 @@ mod tests {
             "WITH c AS (SELECT 1 AS x) VALUES ((SELECT x FROM c))",
         ] {
             let parsed = crate::parse(sql).unwrap();
-            let ast::Stmt::Select(select) = PostgreSQLTranslator::new().translate(&parsed).unwrap()
+            let ast::Stmt::Select(select) = PostgreSQLTranslator::new().translate(parsed).unwrap()
             else {
                 panic!("{sql}: expected SELECT");
             };
@@ -12066,7 +12092,7 @@ mod tests {
         ] {
             let parsed = crate::parse(sql).unwrap();
             let translated = PostgreSQLTranslator::new()
-                .translate_with_prereqs(&parsed)
+                .translate_with_prereqs(parsed)
                 .unwrap();
             assert!(
                 matches!(
@@ -12083,7 +12109,7 @@ mod tests {
     fn drop_role_keeps_how_each_role_is_named() {
         let parsed = crate::parse("DROP ROLE IF EXISTS r, \"R\", CURRENT_USER, public").unwrap();
         let translated = PostgreSQLTranslator::new()
-            .translate_with_prereqs(&parsed)
+            .translate_with_prereqs(parsed)
             .unwrap();
 
         let ast::Cmd::Stmt(ast::Stmt::DropRole { if_exists, roles }) = &translated.cmd else {
@@ -12111,7 +12137,7 @@ mod tests {
         ] {
             let parsed = crate::parse(sql).unwrap();
             let translated = PostgreSQLTranslator::new()
-                .translate_with_prereqs(&parsed)
+                .translate_with_prereqs(parsed)
                 .unwrap();
             assert!(
                 matches!(
@@ -12134,7 +12160,7 @@ mod tests {
         ] {
             let parsed = crate::parse(sql).unwrap();
             let translated = PostgreSQLTranslator::new()
-                .translate_with_prereqs(&parsed)
+                .translate_with_prereqs(parsed)
                 .unwrap();
             assert!(
                 matches!(
@@ -12150,7 +12176,7 @@ mod tests {
     fn assert_not_supported(sql: &str, needle: &str) {
         let parsed = crate::parse(sql).unwrap();
         let err = PostgreSQLTranslator::new()
-            .translate_with_prereqs(&parsed)
+            .translate_with_prereqs(parsed)
             .expect_err(sql)
             .to_string();
         assert!(
@@ -12167,7 +12193,7 @@ mod tests {
         ] {
             let parsed = crate::parse(sql).unwrap();
             let translated = PostgreSQLTranslator::new()
-                .translate_with_prereqs(&parsed)
+                .translate_with_prereqs(parsed)
                 .unwrap();
             assert!(
                 !format!("{translated:?}").contains("pg_information_schema_"),
@@ -12178,7 +12204,7 @@ mod tests {
 
     fn assert_translates(sql: &str) {
         let parsed = crate::parse(sql).unwrap();
-        if let Err(err) = PostgreSQLTranslator::new().translate_with_prereqs(&parsed) {
+        if let Err(err) = PostgreSQLTranslator::new().translate_with_prereqs(parsed) {
             panic!("{sql}: {err}");
         }
     }
@@ -12313,7 +12339,7 @@ mod tests {
         let sql = "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) STORED)";
         let parsed = crate::parse(sql).unwrap();
         let result = PostgreSQLTranslator::new()
-            .translate_with_prereqs(&parsed)
+            .translate_with_prereqs(parsed)
             .expect("translation must succeed");
         let output = result.cmd.to_string();
         assert!(
@@ -12327,7 +12353,7 @@ mod tests {
         let sql = "CREATE TABLE orders (id int GENERATED ALWAYS AS IDENTITY, name text)";
         let parsed = crate::parse(sql).unwrap();
         let result = PostgreSQLTranslator::new()
-            .translate_with_prereqs(&parsed)
+            .translate_with_prereqs(parsed)
             .expect("translation must succeed");
         let output = format!(
             "{} {}",
@@ -12564,7 +12590,7 @@ mod tests {
                     constraint_of_table: false,
                 }
             })
-            .translate_with_prereqs(&parsed)
+            .translate_with_prereqs(parsed)
             .unwrap();
         let chosen: Vec<(&str, &str)> = translated
             .chosen_constraint_names
@@ -12591,7 +12617,7 @@ mod tests {
         let parsed = crate::parse(sql).unwrap();
         let translated = PostgreSQLTranslator::new()
             .with_constraint_name_check(move |_, _, name| name_use(name))
-            .translate_with_prereqs(&parsed)
+            .translate_with_prereqs(parsed)
             .map_err(|err| match err {
                 ParseError::Sqlstate {
                     sqlstate, message, ..
@@ -12844,7 +12870,7 @@ mod tests {
         ] {
             let parsed = crate::parse(sql).unwrap();
             let err = PostgreSQLTranslator::new()
-                .translate(&parsed)
+                .translate(parsed)
                 .expect_err(sql)
                 .to_string();
             assert!(err.contains("specified more than once"), "{sql}: {err}");
@@ -12906,7 +12932,7 @@ mod tests {
         let sql = "INSERT INTO t VALUES (1), (2, 3), (4)";
         let parsed = crate::parse(sql).unwrap();
         let err = PostgreSQLTranslator::new()
-            .translate(&parsed)
+            .translate(parsed)
             .expect_err(sql)
             .to_string();
         assert!(
@@ -12920,7 +12946,7 @@ mod tests {
         let sql = "INSERT INTO t (a, b) VALUES (1, DEFAULT), (2)";
         let parsed = crate::parse(sql).unwrap();
         let err = PostgreSQLTranslator::new()
-            .translate(&parsed)
+            .translate(parsed)
             .expect_err(sql)
             .to_string();
         assert!(
@@ -12934,7 +12960,7 @@ mod tests {
         let sql = "VALUES (1), (2, 3), (4)";
         let parsed = crate::parse(sql).unwrap();
         let err = PostgreSQLTranslator::new()
-            .translate(&parsed)
+            .translate(parsed)
             .expect_err(sql)
             .to_string();
         assert!(
@@ -12946,7 +12972,7 @@ mod tests {
     fn translate_to_sql(sql: &str) -> String {
         let parsed = crate::parse(sql).unwrap();
         PostgreSQLTranslator::new()
-            .translate(&parsed)
+            .translate(parsed)
             .unwrap_or_else(|err| panic!("{sql}: {err}"))
             .to_string()
     }
@@ -13043,7 +13069,7 @@ mod tests {
     #[test]
     fn distinct_on_keeps_its_expressions() {
         let parsed = crate::parse("SELECT DISTINCT ON (a, b + 1) a, b FROM t").unwrap();
-        let stmt = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+        let stmt = PostgreSQLTranslator::new().translate(parsed).unwrap();
         assert_eq!(
             stmt.to_string(),
             "SELECT DISTINCT ON (a, b + 1) a, b FROM t"
@@ -13141,7 +13167,7 @@ mod tests {
             ),
         ] {
             let parsed = crate::parse(sql).unwrap();
-            let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+            let translated = PostgreSQLTranslator::new().translate(parsed).unwrap();
             assert!(
                 format!("{translated:?}").contains(&format!("value: \"{name}\"")),
                 "{sql}: {translated:?}"
@@ -13233,7 +13259,7 @@ mod tests {
         assert_translates("CREATE SEQUENCE s OWNED BY NONE NO MINVALUE NO MAXVALUE CACHE 1");
 
         let parsed = crate::parse("CREATE SEQUENCE s AS integer START WITH 1").unwrap();
-        let stmt = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+        let stmt = PostgreSQLTranslator::new().translate(parsed).unwrap();
         let ast::Stmt::CreateSequence {
             max_value,
             min_value,
@@ -13245,7 +13271,7 @@ mod tests {
         assert_eq!(max_value, Some(i32::MAX as i64));
         assert_eq!(min_value, None);
         let parsed = crate::parse("CREATE SEQUENCE s AS smallint INCREMENT BY -1").unwrap();
-        let stmt = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+        let stmt = PostgreSQLTranslator::new().translate(parsed).unwrap();
         let ast::Stmt::CreateSequence {
             max_value,
             min_value,
@@ -13661,7 +13687,7 @@ mod tests {
         ] {
             let parsed = crate::parse(sql).unwrap();
             assert_eq!(try_extract_grant(&parsed).unwrap(), None, "{sql}");
-            let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+            let translated = PostgreSQLTranslator::new().translate(parsed).unwrap();
             assert_eq!(
                 translated,
                 ast::Stmt::Grant(ast::Grant {
@@ -13716,7 +13742,7 @@ mod tests {
                 "REVOKE of role membership with CASCADE is not supported",
             ),
         ] {
-            match PostgreSQLTranslator::new().translate(&crate::parse(sql).unwrap()) {
+            match PostgreSQLTranslator::new().translate(crate::parse(sql).unwrap()) {
                 Err(ParseError::Sqlstate {
                     sqlstate,
                     message: got,
@@ -13733,7 +13759,7 @@ mod tests {
     #[test]
     fn grant_of_a_role_with_columns_fails() {
         match PostgreSQLTranslator::new()
-            .translate(&crate::parse("GRANT admins (x) TO alice").unwrap())
+            .translate(crate::parse("GRANT admins (x) TO alice").unwrap())
         {
             Err(ParseError::Sqlstate {
                 sqlstate, message, ..
@@ -13755,7 +13781,7 @@ mod tests {
             "CREATE TRIGGER tr AFTER UPDATE OF a ON t FOR EACH ROW WHEN (new.a > 0) EXECUTE FUNCTION s.f('b', '1')",
             "CREATE OR REPLACE TRIGGER tr BEFORE DELETE ON t FOR EACH STATEMENT EXECUTE FUNCTION f()",
         ] {
-            let result = PostgreSQLTranslator::new().translate(&crate::parse(sql).unwrap());
+            let result = PostgreSQLTranslator::new().translate(crate::parse(sql).unwrap());
             assert!(
                 matches!(
                     result,
@@ -13772,7 +13798,7 @@ mod tests {
     #[test]
     fn function_name_with_a_schema_splits_into_the_schema_and_the_function() {
         let parsed = crate::parse("SELECT auth.uid()").unwrap();
-        let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+        let translated = PostgreSQLTranslator::new().translate(parsed).unwrap();
         assert!(translated.to_string().contains("auth.uid"), "{translated}");
         assert_eq!(
             split_function_name(&qualified_function_name("auth", "uid")),

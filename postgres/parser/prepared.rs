@@ -106,16 +106,21 @@ pub fn try_extract_prepare(
 }
 
 /// `EXECUTE name [(expression, ...)]`.
+/// Takes the arguments out of the parse tree: a copy of a deep tree could use all of the stack.
 pub fn try_extract_execute(
-    parse_result: &ParseResult,
+    parse_result: &mut ParseResult,
 ) -> Result<Option<PgExecuteStmt>, ParseError> {
-    let Some((NodeRef::ExecuteStmt(stmt), ..)) = parse_result.protobuf.nodes().into_iter().next()
-    else {
+    let statement = parse_result
+        .protobuf
+        .stmts
+        .first_mut()
+        .and_then(|statement| statement.stmt.as_mut()?.node.as_mut());
+    let Some(NodeEnum::ExecuteStmt(stmt)) = statement else {
         return Ok(None);
     };
     Ok(Some(PgExecuteStmt {
         name: stmt.name.clone(),
-        args: stmt.params.clone(),
+        args: std::mem::take(&mut stmt.params),
     }))
 }
 
@@ -175,11 +180,11 @@ pub fn argument_is_unknown(arg: &pg_query::protobuf::Node) -> bool {
 /// Returns `SELECT (arg1), (arg2), ...`, one row with the value of each argument. With
 /// `types`, each value is cast to the type at the same position.
 pub fn arguments_query(
-    args: &[pg_query::protobuf::Node],
+    args: &mut [pg_query::protobuf::Node],
     types: Option<&[String]>,
 ) -> Result<String, ParseError> {
     let columns = args
-        .iter()
+        .iter_mut()
         .enumerate()
         .map(|(index, arg)| {
             let expr = crate::policy_condition::deparse_expr(arg)?;

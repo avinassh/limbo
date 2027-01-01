@@ -1525,7 +1525,7 @@ impl StoredDomainDefault {
             // A DEFAULT names no table and no VALUE, so its namespace is not read.
             NamespaceId::ROOT,
             turso_core::AnalyzedExpression::Default(&self.column("")),
-            &self.expr()?,
+            Cow::Owned(self.expr()?),
             mode,
         )
     }

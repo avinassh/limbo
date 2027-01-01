@@ -92,7 +92,7 @@ impl Dialect for PostgresDialect {
         // The text is a statement, not stored table text.
         let translator = turso_pg_parser::translator::PostgreSQLTranslator::new()
             .with_unique_merged_into_primary_key();
-        match translator.translate_with_prereqs(&parse_result) {
+        match translator.translate_with_prereqs(parse_result) {
             Ok(translated) => Ok((Some(translated.cmd), consumed)),
             Err(error) => Err(sql_parse_error(error)),
         }
@@ -471,7 +471,7 @@ impl turso_core::dialect::StoredSql for PostgresDialect {
         let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
         let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
         let stmt = translator
-            .translate(&parse_result)
+            .translate(parse_result)
             .map_err(sql_parse_error)?;
         match stmt {
             stmt @ turso_core::ast::Stmt::CreateTable { .. } => Ok(stmt),
@@ -631,7 +631,7 @@ impl turso_core::dialect::StoredSql for PostgresDialect {
         // could change it. CREATE FUNCTION refuses such overloads, so this cannot happen yet.
         let parsed = turso_pg_parser::parse_stored_index(stored).map_err(sql_parse_error)?;
         turso_pg_parser::translator::PostgreSQLTranslator::new()
-            .translate(&parsed)
+            .translate(parsed)
             .map(|stmt| Some(ast::Cmd::Stmt(stmt)))
             .map_err(sql_parse_error)
     }
@@ -717,7 +717,7 @@ impl PostgresDialect {
         let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
         let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
         let stmt = translator
-            .translate(&parse_result)
+            .translate(parse_result)
             .map_err(sql_parse_error)?;
         match stmt {
             turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } => {
@@ -2837,7 +2837,7 @@ pub(crate) fn domain_check_text(
             conn,
             crate::namespace::namespace_of_oid(domain.typnamespace),
             AnalyzedExpression::DomainCheck,
-            &expr,
+            std::borrow::Cow::Owned(expr),
             mode,
         )?;
         Ok(Some(text))

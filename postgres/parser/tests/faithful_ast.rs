@@ -11,13 +11,13 @@ use turso_pg_parser::translator::{
 use turso_pg_parser::{parse, ParseError};
 
 fn translate(sql: &str) -> Result<ast::Stmt, ParseError> {
-    PostgreSQLTranslator::new().translate(&parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}")))
+    PostgreSQLTranslator::new().translate(parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}")))
 }
 
 /// The SQLSTATE and message of the error that the translation of `sql` returns.
 fn error(sql: &str) -> (String, String) {
     let parsed = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-    match PostgreSQLTranslator::new().translate_with_prereqs(&parsed) {
+    match PostgreSQLTranslator::new().translate_with_prereqs(parsed) {
         Err(ParseError::Sqlstate {
             sqlstate, message, ..
         }) => (sqlstate.to_string(), message),
@@ -1122,7 +1122,7 @@ fn a_serial_column_is_an_integer_column_with_a_sequence() {
     ] {
         let sql = format!("CREATE TABLE t (id {serial})");
         let translated = PostgreSQLTranslator::new()
-            .translate_with_prereqs(&parse(&sql).unwrap())
+            .translate_with_prereqs(parse(&sql).unwrap())
             .unwrap();
         let [ast::Stmt::CreateSequence {
             seq_name,
@@ -1394,12 +1394,12 @@ fn prepare_gives_the_types_next_to_the_query() {
     );
     assert!(prepare("SELECT 1").unwrap().is_none());
 
-    let execute = try_extract_execute(&parse("EXECUTE p (1, 'a', NULL, 1 + 2)").unwrap())
+    let mut execute = try_extract_execute(&mut parse("EXECUTE p (1, 'a', NULL, 1 + 2)").unwrap())
         .unwrap()
         .unwrap();
     assert_eq!(execute.name, "p");
     assert_eq!(
-        turso_pg_parser::prepared::arguments_query(&execute.args, None).unwrap(),
+        turso_pg_parser::prepared::arguments_query(&mut execute.args, None).unwrap(),
         "SELECT (1), ('a'), (NULL), (1 + 2)"
     );
     let unknown = execute

@@ -6,6 +6,7 @@
 //! It prints the typed tree of [turso_core::Connection::analyze_stored_expression].
 //! Names are qualified only when the session's search_path does not find them.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use std::collections::BTreeMap;
@@ -81,14 +82,16 @@ impl PrintMode {
 }
 
 /// Prints a stored expression of a table in `namespace` as `pg_get_expr` does.
+/// A policy condition changes before it prints. Give it as `Cow::Owned`, so that
+/// no copy of a deep expression uses all of the stack.
 pub(crate) fn print_stored_expression(
     conn: &Connection,
     namespace: NamespaceId,
     what: AnalyzedExpression<'_>,
-    expr: &Expr,
+    expr: Cow<'_, Expr>,
     mode: PrintMode,
 ) -> Result<String> {
-    Ok(deparse_expressions(conn, namespace, what, &[expr], mode)?.text)
+    Ok(deparse_expressions(conn, namespace, what, vec![expr], mode)?.text)
 }
 
 /// Prints one index key as pg_get_indexdef does: in parentheses unless it looks
@@ -102,7 +105,7 @@ pub(crate) fn print_index_key(
     mode: PrintMode,
 ) -> Result<String> {
     let what = AnalyzedExpression::IndexKey(table);
-    deparse_expressions(conn, namespace, what, &[expr], mode).map(index_key_text)
+    deparse_expressions(conn, namespace, what, vec![Cow::Borrowed(expr)], mode).map(index_key_text)
 }
 
 /// [print_index_key] for the stored expression `tree` of a key of an index of
@@ -156,7 +159,7 @@ fn deparse_expressions(
     conn: &Connection,
     namespace: NamespaceId,
     what: AnalyzedExpression<'_>,
-    exprs: &[&Expr],
+    exprs: Vec<Cow<'_, Expr>>,
     mode: PrintMode,
 ) -> Result<Deparsed> {
     let table = match what {
@@ -170,15 +173,14 @@ fn deparse_expressions(
     };
     let mut sublinks = vec![];
     let mut analyzed = Vec::with_capacity(exprs.len());
-    for expr in exprs {
-        let mut expr = (*expr).clone();
+    for mut expr in exprs {
         if let AnalyzedExpression::Policy(table) = what {
             let analyze_stored =
                 |what: AnalyzedExpression<'_>, expr: &Expr| analyze(conn, namespace, what, expr);
             replace_sublinks(
                 &analyze_stored,
                 table,
-                &mut expr,
+                expr.to_mut(),
                 &mut sublinks,
                 Nested::Refuse,
             )?;
@@ -1804,7 +1806,7 @@ mod tests {
         let sql = format!("SELECT 1 FROM {table} WHERE {condition}");
         let parsed = turso_pg_parser::parse(&sql).unwrap();
         let stmt = turso_pg_parser::translator::PostgreSQLTranslator::new()
-            .translate(&parsed)
+            .translate(parsed)
             .unwrap();
         let ast::Stmt::Select(select) = stmt else {
             panic!("{sql} is a query");
@@ -1829,7 +1831,7 @@ mod tests {
                     conn.inner(),
                     namespace,
                     AnalyzedExpression::Check(&table),
-                    &check.expr,
+                    Cow::Borrowed(&check.expr),
                     PrintMode::PLAIN,
                 )
             })
@@ -1936,7 +1938,7 @@ mod tests {
                 conn.inner(),
                 namespace,
                 AnalyzedExpression::Default(column),
-                column.default.as_deref().unwrap(),
+                Cow::Borrowed(column.default.as_deref().unwrap()),
                 PrintMode::PLAIN,
             );
             assert_eq!(printed.unwrap(), *expected, "{written}");
@@ -1987,7 +1989,7 @@ mod tests {
                 conn.inner(),
                 namespace,
                 AnalyzedExpression::Policy(&table),
-                &condition("p", written),
+                Cow::Owned(condition("p", written)),
                 PrintMode::PLAIN,
             );
             assert_eq!(printed.unwrap(), expected, "{written}");
@@ -2012,7 +2014,7 @@ mod tests {
                 conn.inner(),
                 namespace,
                 AnalyzedExpression::Policy(&table),
-                &condition("p", written),
+                Cow::Owned(condition("p", written)),
                 PrintMode::PLAIN,
             )
             .unwrap_err();

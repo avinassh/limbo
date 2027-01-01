@@ -322,7 +322,7 @@ pub(crate) fn condition_text(
         conn,
         namespace,
         turso_core::AnalyzedExpression::Policy(table),
-        &expr,
+        std::borrow::Cow::Owned(expr),
         mode,
     )
 }

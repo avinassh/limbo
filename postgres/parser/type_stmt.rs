@@ -5,7 +5,6 @@
 use crate::pg_query;
 use pg_query::protobuf::node::Node;
 use pg_query::protobuf::{ConstrType, DropBehavior, ObjectType};
-use pg_query::NodeRef;
 use turso_ast as ast;
 
 use crate::errcodes::{
@@ -99,10 +98,9 @@ pub struct PgTypeName {
 /// The statement if it is about a user-defined type.
 pub(crate) fn try_extract_type_statement(
     sql: &str,
-    parse_result: &ParseResult,
+    parse_result: &mut ParseResult,
 ) -> Result<Option<PgTypeCatalogStmt>, ParseError> {
-    let nodes = parse_result.protobuf.nodes();
-    let Some((node, ..)) = nodes.first() else {
+    let Some(node) = first_statement(parse_result) else {
         return Ok(None);
     };
     let Some(stmt) = type_statement(sql, node)? else {
@@ -116,20 +114,29 @@ pub(crate) fn try_extract_type_statement(
 
 /// Reads a type statement from the text that [`try_extract_type_statement`] accepted.
 pub fn parse_type_statement(sql: &str) -> Result<PgTypeStmt, ParseError> {
-    let parse_result = crate::parse(sql)?;
-    let nodes = parse_result.protobuf.nodes();
-    let node = nodes
-        .first()
-        .map(|(node, ..)| node)
+    let mut parse_result = crate::parse(sql)?;
+    let node = first_statement(&mut parse_result)
         .ok_or_else(|| ParseError::internal_error("no statement about a type"))?;
     type_statement(sql, node)?
         .ok_or_else(|| ParseError::internal_error("not a statement about a type"))
 }
 
+/// The first statement of `parse_result`, if it has one.
+fn first_statement(parse_result: &mut ParseResult) -> Option<&mut Node> {
+    parse_result
+        .protobuf
+        .stmts
+        .first_mut()?
+        .stmt
+        .as_mut()?
+        .node
+        .as_mut()
+}
+
 /// The type statement that `node` is, if any.
-fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, ParseError> {
+fn type_statement(sql: &str, node: &mut Node) -> Result<Option<PgTypeStmt>, ParseError> {
     Ok(Some(match node {
-        NodeRef::CreateEnumStmt(create) => PgTypeStmt::CreateEnum {
+        Node::CreateEnumStmt(create) => PgTypeStmt::CreateEnum {
             name: type_name_of_names(&create.type_name)?,
             labels: create
                 .vals
@@ -140,7 +147,7 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                 })
                 .collect::<Result<_, _>>()?,
         },
-        NodeRef::CreateDomainStmt(create) => {
+        Node::CreateDomainStmt(create) => {
             let base = create
                 .type_name
                 .as_ref()
@@ -152,8 +159,8 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                 collate: create.coll_clause.is_some(),
                 elements: create
                     .constraints
-                    .iter()
-                    .map(|element| match &element.node {
+                    .iter_mut()
+                    .map(|element| match &mut element.node {
                         Some(Node::Constraint(constraint)) => domain_element(constraint),
                         _ => Err(ParseError::internal_error(
                             "an element of CREATE DOMAIN is not a constraint",
@@ -162,7 +169,7 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                     .collect::<Result<_, _>>()?,
             }
         }
-        NodeRef::DropStmt(drop)
+        Node::DropStmt(drop)
             if matches!(
                 ObjectType::try_from(drop.remove_type),
                 Ok(ObjectType::ObjectType | ObjectType::ObjectDomain)
@@ -182,7 +189,7 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
                 domain: ObjectType::try_from(drop.remove_type) == Ok(ObjectType::ObjectDomain),
             }
         }
-        NodeRef::AlterEnumStmt(alter) => {
+        Node::AlterEnumStmt(alter) => {
             let name = type_name_of_names(&alter.type_name)?;
             let form = alter_enum_form(sql)?;
             if form.renames {
@@ -208,7 +215,7 @@ fn type_statement(sql: &str, node: &NodeRef<'_>) -> Result<Option<PgTypeStmt>, P
 
 /// The CREATE DOMAIN element of `constraint`. Refusals use PostgreSQL's messages.
 fn domain_element(
-    constraint: &pg_query::protobuf::Constraint,
+    constraint: &mut pg_query::protobuf::Constraint,
 ) -> Result<PgDomainElement, ParseError> {
     let refused = |sqlstate, message| Ok(PgDomainElement::Refused { sqlstate, message });
     let name = (!constraint.conname.is_empty()).then(|| constraint.conname.clone());
@@ -221,7 +228,7 @@ fn domain_element(
         Ok(ConstrType::ConstrCheck) => {
             let condition = constraint
                 .raw_expr
-                .as_deref()
+                .as_deref_mut()
                 .ok_or_else(|| ParseError::internal_error("CHECK without a condition"))?;
             Ok(PgDomainElement::Check {
                 name,
@@ -232,7 +239,7 @@ fn domain_element(
         Ok(ConstrType::ConstrDefault) => {
             let expression = constraint
                 .raw_expr
-                .as_deref()
+                .as_deref_mut()
                 .ok_or_else(|| ParseError::internal_error("DEFAULT without an expression"))?;
             Ok(PgDomainElement::Default {
                 expression: crate::policy_condition::deparse_expr(expression)?,
@@ -320,9 +327,9 @@ fn domain_expression(
 ) -> Result<ast::Expr, ParseError> {
     let sql = format!("SELECT {text}");
     let parse_result = crate::parse(&sql)?;
-    let mut select = match parse_result.protobuf.stmts.as_slice() {
+    let select = match parse_result.protobuf.stmts.as_slice() {
         [statement] => match statement.stmt.as_ref().and_then(|stmt| stmt.node.as_ref()) {
-            Some(Node::SelectStmt(select)) => select.clone(),
+            Some(Node::SelectStmt(select)) => select,
             _ => {
                 return Err(ParseError::internal_error(
                     "a domain CHECK or DEFAULT is not an expression",
@@ -335,7 +342,7 @@ fn domain_expression(
             ))
         }
     };
-    for target in &mut select.target_list {
+    for target in &select.target_list {
         refuse_outside_query(target, place, refusal_of_column)?;
     }
     crate::translator::PostgreSQLTranslator::new().translate_function_body(&sql)
@@ -345,12 +352,12 @@ fn domain_expression(
 /// function in `expression`, and with `refusal_of_column` for a column. `place` names the
 /// expression in the errors.
 pub(crate) fn refuse_outside_query(
-    expression: &mut pg_query::protobuf::Node,
+    expression: &pg_query::protobuf::Node,
     place: &str,
     refusal_of_column: fn(&pg_query::protobuf::ColumnRef) -> Option<ParseError>,
 ) -> Result<(), ParseError> {
     let mut refusal = None;
-    crate::policy_condition::for_each_node(expression, &mut |node| {
+    crate::policy_condition::for_each_node_ref(expression, &mut |node| {
         if refusal.is_none() {
             refusal = match node {
                 Node::ColumnRef(column) => refusal_of_column(column),
@@ -499,8 +506,8 @@ mod tests {
                 domain: false,
             }
         );
-        let parsed = crate::parse("CREATE TYPE e AS ENUM ();").unwrap();
-        let stmt = try_extract_type_statement("  CREATE TYPE e AS ENUM ();  ", &parsed)
+        let mut parsed = crate::parse("CREATE TYPE e AS ENUM ();").unwrap();
+        let stmt = try_extract_type_statement("  CREATE TYPE e AS ENUM ();  ", &mut parsed)
             .unwrap()
             .unwrap();
         assert_eq!(stmt.sql, "CREATE TYPE e AS ENUM ()");
