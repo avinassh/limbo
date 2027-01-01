@@ -88,3 +88,12 @@ pub(crate) fn trace_scope_with_detail(_label: &'static str, _detail: &'static st
 #[cfg(not(feature = "stacker"))]
 #[inline]
 pub(crate) fn trace_remaining(_label: &'static str) {}
+
+/// Checks the stack for one level of a recursive pass of the planner or the
+/// code generator. Keep the guard until the level returns. The check passes
+/// always when turso_ast is built without its `stacker` feature, which the
+/// `stacker` feature of this crate turns on.
+pub(crate) fn check_depth() -> crate::Result<turso_ast::stack::Guard> {
+    turso_ast::stack::Guard::enter()
+        .map_err(|message| crate::LimboError::ParseError(message.into()))
+}
