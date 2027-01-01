@@ -5260,12 +5260,13 @@ fn typer_unifies_set_operations_and_values() {
             "finish Result",
             "finish_result_list SetOperationArm 1",
             "unify Union integer, integer",
-            "unify Except integer, integer, integer",
+            "unify Except integer, integer",
             "finish_statement",
         ],
         None,
     );
-    // The place of each call is the operation of its last input.
+    // The place of each call is the operation of its last input. The first input of the second
+    // call stands for the first operation.
     check(
         "SELECT 1 UNION ALL SELECT 2 UNION SELECT 3",
         &[
@@ -5279,7 +5280,7 @@ fn typer_unifies_set_operations_and_values() {
             "finish Result",
             "finish_result_list SetOperationArm 1",
             "unify UnionAll integer, integer",
-            "unify Union integer, integer, integer",
+            "unify Union integer, integer",
             "finish_statement",
         ],
         None,

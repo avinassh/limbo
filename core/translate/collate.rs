@@ -628,23 +628,55 @@ pub(super) fn unify_compound_columns(
                     .map(Into::into)
             })
             .collect();
-        let mut common = None;
+        let mut common: Option<ast::ValueType> = None;
+        // Whether an operation after the first one changed the type of the column.
+        let mut changed = false;
         // The column type at each UNION, INTERSECT or EXCEPT that removes duplicates.
         let mut key_types: Vec<ast::ValueType> = Vec::new();
         for last in 1..arms.len() {
             let place = unify_place(operators[last - 1]);
             let mut inputs: Vec<&mut Expr> = Vec::new();
             let mut tables: Vec<Option<&TableReferences>> = Vec::new();
-            for arm in arms[..=last].iter_mut() {
-                push_column_inputs(arm, column, &mut inputs, &mut tables);
+            // A placeholder with the type of the operations to the left stands for their
+            // inputs, so that each call is as long as one arm and not as the whole chain.
+            let mut left = common.map(|left| {
+                Expr::Typed(Box::new(ast::Typed::CaseTest {
+                    ty: left.ty,
+                    collation: left.collation,
+                }))
+            });
+            match &mut left {
+                Some(left) => {
+                    inputs.push(left);
+                    tables.push(None);
+                    push_column_inputs(arms[last], column, &mut inputs, &mut tables);
+                }
+                None => {
+                    for arm in arms[..=last].iter_mut() {
+                        push_column_inputs(arm, column, &mut inputs, &mut tables);
+                    }
+                }
             }
             let ty = typing.unify(&mut inputs, &tables, place)?;
             if operators[last - 1] != ast::CompoundOperator::UnionAll {
                 key_types.push(ty);
             }
+            changed |= common.is_some_and(|left| left.ty.id != ty.ty.id);
             common = Some(ty);
         }
-        let common = common.expect("a set operation has two arms or more");
+        let mut common = common.expect("a set operation has two arms or more");
+        // The calls converted the inputs of each arm to the type of its own operation. One
+        // more call converts the inputs of the arms to the left of a change of the type, as a
+        // call with the inputs of all the arms does.
+        if changed {
+            let mut inputs: Vec<&mut Expr> = Vec::new();
+            let mut tables: Vec<Option<&TableReferences>> = Vec::new();
+            for arm in arms.iter_mut() {
+                push_column_inputs(arm, column, &mut inputs, &mut tables);
+            }
+            let place = unify_place(operators[operators.len() - 1]);
+            common = typing.unify(&mut inputs, &tables, place)?;
+        }
         // FIXME(pg-setop-tree): PostgreSQL removes duplicates in each operation's own column type.
         // We convert every arm to the last type first, so two different values can become equal:
         // `bigint UNION bigint UNION ALL double precision`. A plan node per operation fixes this.

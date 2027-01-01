@@ -333,8 +333,9 @@ impl StatementTyperState {
 
     /// Port of the part of `transformSetOperationTree` that types one column of a set operation.
     /// Types it as a left-deep tree of two-input operations, as PostgreSQL does.
-    /// - `inputs`: one input per arm, up to the last operation. The caller makes one call per
-    ///   operation, from the left, as core does. Only the call of an operation checks its
+    /// - `inputs`: one input per arm, up to the last operation, or a placeholder with the type
+    ///   of the operations to the left and the input of the last arm. The caller makes one call
+    ///   per operation, from the left, as core does. Only the call of an operation checks its
     ///   collations. Example: in `tc UNION tp UNION t` the first call fails with 42P21.
     /// - `all`: whether the last operation is UNION ALL.
     fn unify_set_operation(
