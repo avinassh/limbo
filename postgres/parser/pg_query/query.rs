@@ -49,7 +49,7 @@ fn parse_inner(statement: &str, parser_options: ParserOptions) -> Result<ParseRe
     } else {
         let data = unsafe { std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len as usize) };
         let stderr = unsafe { CStr::from_ptr(result.stderr_buffer) }.to_string_lossy().to_string();
-        protobuf::ParseResult::decode(data).map_err(Error::Decode).map(|result| ParseResult::new(result, stderr))
+        protobuf::ParseResult::decode_with_options(data, crate::depth::decode_options()).map_err(Error::Decode).map(|result| ParseResult::new(result, stderr))
     };
     unsafe { pg_query_free_protobuf_parse_result(result) };
     parse_result
@@ -340,7 +340,7 @@ pub fn parse_plpgsql_protobuf(stmt: &str) -> Result<protobuf::PLpgSqlParseResult
         Err(Error::Parse(message))
     } else {
         let data = unsafe { std::slice::from_raw_parts(result.parse_tree.data as *const u8, result.parse_tree.len as usize) };
-        protobuf::PLpgSqlParseResult::decode(data).map_err(Error::Decode)
+        protobuf::PLpgSqlParseResult::decode_with_options(data, crate::depth::decode_options()).map_err(Error::Decode)
     };
     unsafe { pg_query_free_plpgsql_protobuf_parse_result(result) };
     parse_result
@@ -420,7 +420,7 @@ pub fn scan(sql: &str) -> Result<protobuf::ScanResult> {
         Err(Error::Scan(message))
     } else {
         let data = unsafe { std::slice::from_raw_parts(result.pbuf.data as *const u8, result.pbuf.len as usize) };
-        protobuf::ScanResult::decode(data).map_err(Error::Decode)
+        protobuf::ScanResult::decode_with_options(data, crate::depth::decode_options()).map_err(Error::Decode)
     };
     unsafe { pg_query_free_scan_result(result) };
     scan_result

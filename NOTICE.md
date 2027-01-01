@@ -201,6 +201,14 @@ Collet. postgres/parser/pg_query/VENDORED.md lists the changes to these files:
 * Homepage: https://github.com/protocolbuffers/protobuf
 * Homepage: https://github.com/Cyan4973/xxHash
 
+The PostgreSQL parser depends on a fork of Prost, distributed by Dan Burkert and
+the Tokio contributors, which adds per-call decode options and a stack check to
+Prost 0.13.5. FORK.md in the fork lists the changes:
+
+* License: licenses/prost-apache-license.md (Apache License v2.0)
+* Homepage: https://github.com/tokio-rs/prost
+* Homepage: https://github.com/avinassh/prost
+
 The PostgreSQL frontend depends on hex, distributed by its authors:
 
 * License: licenses/hex-mit-license.md (MIT License)

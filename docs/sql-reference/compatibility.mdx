@@ -77,6 +77,53 @@ overflow the stack of Turso. Thus Turso does not load such a view: a statement
 that reads it gets an error, `ALTER TABLE` gets the error of the limit, and
 `DROP VIEW` removes the view. A database with such a trigger does not open.
 
+### Nesting limits of the PostgreSQL frontend
+
+The PostgreSQL frontend stops a statement that nests too deeply with SQLSTATE
+`54001`, as PostgreSQL does when a statement goes past `max_stack_depth`. The
+connection stays open, and the next statement runs. The limits are not the
+limits of PostgreSQL, so a statement that PostgreSQL runs can fail:
+
+| Limit | Value | Error |
+|-------|-------|-------|
+| Nested messages in the parse tree of a statement | 4096 | `54001` `stack depth limit exceeded` |
+| Height of an expression | 100 | `54001` `stack depth limit exceeded` |
+| Levels of the parser stack | 10,000 | `42601` `memory exhausted at or near ...` |
+
+The parse tree of libpg_query has one message for each node of the statement,
+and some nodes add more than one level. For example, a chain of `UNION ALL`
+with `n` terms has `n + 7` nested messages at the top of a statement, so a
+chain of more than 4088 terms fails. The parser stack limit and its error are
+the same as in PostgreSQL.
+
+The height of an expression counts each operator, function call and scalar
+subquery that holds another one, and the constant or column at the bottom:
+
+- A chain of one operator, such as `1 + 1 + 1`, is one level for each
+  operator, so a chain of 100 terms is at the limit.
+- An operand that is not the left operand of the same operator, such as an
+  operand in parentheses or the chain `x + 1 + 1` in `x + 1 + 1 > 0`, is one
+  more level. Thus `1 + (1 + (...))` gets to the limit at 50 operators.
+- `abs(abs(...))` with 99 calls, and `(SELECT (SELECT ...))` with 99
+  subqueries, are at the limit.
+
+When a statement calls an SQL function, the frontend puts the body of the
+function in the place of the call. An expression that is then nested more than
+48 levels deep fails with `0A000`.
+
+The frontend also checks the stack that is left before each level of the
+parse tree, of a query and of an expression, and fails with `54001` when
+little stack is left. The parser of libpg_query runs on the stack of the
+thread that runs the statement, and stops at a limit that it computes from
+that stack: the stack that is left less 512 kB, at most 2 MB. Thus a
+statement can fail before it gets to a limit of the table, on a thread with a
+small stack and in a debug build, which uses more stack for each level. For
+example, the parser of a debug build stops 400 nested queries in `FROM`.
+
+The same limits apply to the body of an SQL or PL/pgSQL function when `CREATE
+FUNCTION` parses it, and to the stored text of a table, an index, a policy, a
+domain or a function.
+
 ## PostgreSQL schema metadata
 
 The PostgreSQL opening functions initialize the relation catalog before returning
