@@ -4158,6 +4158,12 @@ impl PostgreSQLTranslator {
                             field.sval
                         )));
                     }
+                    // Each field and each group of subscripts is a level of the tree, and the
+                    // passes after the translator recurse one time for each level.
+                    if !indices.is_empty() {
+                        self.add_child_level()?;
+                    }
+                    self.add_child_level()?;
                     expr = unresolved(ast::Unresolved::FieldSelect {
                         base: subscripted(expr, std::mem::take(&mut indices)),
                         field: field.sval.clone(),
@@ -4174,6 +4180,9 @@ impl PostgreSQLTranslator {
                     )))
                 }
             }
+        }
+        if !indices.is_empty() {
+            self.add_child_level()?;
         }
         Ok(subscripted(expr, indices))
     }
