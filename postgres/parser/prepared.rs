@@ -89,15 +89,16 @@ pub fn try_extract_prepare(
         .take()
         .filter(|node| node.node.is_some())
         .ok_or_else(|| ParseError::internal_error("PREPARE has no query"))?;
-    let query = pg_query::protobuf::ParseResult {
-        version: parse_result.protobuf.version,
-        stmts: vec![pg_query::protobuf::RawStmt {
-            stmt: Some(query),
-            ..Default::default()
-        }],
-    }
-    .deparse(pg_query::DeparseOptions::default())
-    .map_err(|error| ParseError::not_supported(format!("this statement in PREPARE: {error}")))?;
+    let query = crate::policy_condition::deparse(
+        &pg_query::protobuf::ParseResult {
+            version: parse_result.protobuf.version,
+            stmts: vec![pg_query::protobuf::RawStmt {
+                stmt: Some(query),
+                ..Default::default()
+            }],
+        },
+        |error| ParseError::not_supported(format!("this statement in PREPARE: {error}")),
+    )?;
     Ok(Some(PgPrepareStmt {
         name: stmt.name.clone(),
         parameter_types,

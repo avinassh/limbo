@@ -252,7 +252,13 @@ pub(crate) fn deparse_expr(expr: &mut Node) -> Result<String, ParseError> {
         ..Default::default()
     };
     let statement = parse_result_of(NodeEnum::SelectStmt(Box::new(select)));
-    let sql = statement.deparse(pg_query::DeparseOptions::default());
+    // pg_query fails to deparse only a node that it does not support.
+    let sql = deparse(&statement, |error| {
+        ParseError::sqlstate(
+            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
+            error.to_string(),
+        )
+    });
     *expr = statement
         .stmts
         .into_iter()
@@ -268,13 +274,7 @@ pub(crate) fn deparse_expr(expr: &mut Node) -> Result<String, ParseError> {
         })
         .map(|value| *value)
         .expect("the deparser does not change the statement");
-    // pg_query fails to deparse only a node that it does not support.
-    let sql = sql.map_err(|e| {
-        ParseError::sqlstate(
-            crate::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED,
-            e.to_string(),
-        )
-    })?;
+    let sql = sql?;
     sql.strip_prefix("SELECT ")
         .map(str::to_string)
         .ok_or_else(|| {
@@ -283,9 +283,31 @@ pub(crate) fn deparse_expr(expr: &mut Node) -> Result<String, ParseError> {
 }
 
 /// The text pg_query prints for the statement `statement`. Unlike `NodeEnum::deparse`, it
-/// takes the statement, so that no copy of a deep tree uses all of the stack.
-pub(crate) fn deparse_statement(statement: NodeEnum) -> Result<String, pg_query::Error> {
-    parse_result_of(statement).deparse(pg_query::DeparseOptions::default())
+/// takes the statement, so that no copy of a deep tree uses all of the stack. See [deparse]
+/// for the errors.
+pub(crate) fn deparse_statement(
+    statement: NodeEnum,
+    unsupported: impl FnOnce(pg_query::Error) -> ParseError,
+) -> Result<String, ParseError> {
+    deparse(&parse_result_of(statement), unsupported)
+}
+
+/// The text pg_query prints for `statements`. The deparser checks the stack as PostgreSQL
+/// does, which gives the depth error. For another error, `unsupported` gives the error.
+pub(crate) fn deparse(
+    statements: &pg_query::protobuf::ParseResult,
+    unsupported: impl FnOnce(pg_query::Error) -> ParseError,
+) -> Result<String, ParseError> {
+    statements
+        .deparse(pg_query::DeparseOptions::default())
+        .map_err(|error| deparse_error(error, unsupported))
+}
+
+fn deparse_error(
+    error: pg_query::Error,
+    unsupported: impl FnOnce(pg_query::Error) -> ParseError,
+) -> ParseError {
+    crate::depth::depth_error(&error).unwrap_or_else(|| unsupported(error))
 }
 
 /// A parse result with the one statement `statement`, the input of the deparser.
@@ -362,4 +384,32 @@ pub(crate) fn is_one_value(select: &SelectStmt) -> bool {
         && select.with_clause.is_none()
         && select.into_clause.is_none()
         && select.op() == SetOperation::SetopNone
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The deparser checks the stack as PostgreSQL does. Its error is the depth error, and
+    /// not the error of a node that the deparser does not support.
+    #[test]
+    fn a_deparse_error_of_the_stack_is_the_depth_error() {
+        let unsupported = |error: pg_query::Error| ParseError::not_supported(error);
+        let stack = pg_query::Error::Parse(turso_ast::stack::LIMIT_EXCEEDED.to_string());
+        assert!(matches!(
+            deparse_error(stack, unsupported),
+            ParseError::Sqlstate {
+                sqlstate: "54001",
+                ..
+            }
+        ));
+        let node = pg_query::Error::Parse("unsupported node type".to_string());
+        assert!(matches!(
+            deparse_error(node, unsupported),
+            ParseError::Sqlstate {
+                sqlstate: "0A000",
+                ..
+            }
+        ));
+    }
 }

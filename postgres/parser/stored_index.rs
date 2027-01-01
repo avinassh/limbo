@@ -158,8 +158,9 @@ fn stored_index(stored: &str) -> Result<IndexStmt, ParseError> {
 }
 
 fn print_index(index: IndexStmt) -> Result<String, ParseError> {
-    crate::policy_condition::deparse_statement(NodeEnum::IndexStmt(Box::new(index)))
-        .map_err(|error| ParseError::not_supported(format!("this index definition: {error}")))
+    crate::policy_condition::deparse_statement(NodeEnum::IndexStmt(Box::new(index)), |error| {
+        ParseError::not_supported(format!("this index definition: {error}"))
+    })
 }
 
 /// The one CREATE INDEX statement of `parsed`.

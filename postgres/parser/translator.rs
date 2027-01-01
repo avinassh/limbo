@@ -7938,8 +7938,9 @@ fn create_schema_elements(
                         )));
                 }
             }
-            let sql = crate::policy_condition::deparse_statement(element)
-                .map_err(|e| ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED, e.to_string()))?;
+            let sql = crate::policy_condition::deparse_statement(element, |e| {
+                ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED, e.to_string())
+            })?;
             Ok((order, sql))
         })
         .collect::<Result<Vec<_>, ParseError>>()?;

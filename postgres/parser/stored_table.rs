@@ -434,8 +434,9 @@ pub(crate) fn merge_unique_with_primary_key(create: &mut CreateStmt) -> bool {
 }
 
 pub(crate) fn print_create_table(create: CreateStmt) -> Result<String, ParseError> {
-    crate::policy_condition::deparse_statement(NodeEnum::CreateStmt(create))
-        .map_err(|error| ParseError::not_supported(format!("this table definition: {error}")))
+    crate::policy_condition::deparse_statement(NodeEnum::CreateStmt(create), |error| {
+        ParseError::not_supported(format!("this table definition: {error}"))
+    })
 }
 
 /// Calls `visit` with each table and column constraint of `elements`.
