@@ -576,7 +576,7 @@ impl<'a> Resolver<'a> {
     pub(super) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
         let depth = self.fork_shared.query_nesting_depth.get();
         if self.remaining_query_depth() == 0 {
-            return Err(query_nested_too_deeply_error());
+            return Err(self.query_nested_too_deeply_error());
         }
         let stack = crate::stack::check_depth()?;
         self.fork_shared.query_nesting_depth.set(depth + 1);
@@ -605,6 +605,16 @@ impl<'a> Resolver<'a> {
     /// The outermost SELECT opens a scope but does not count as nesting.
     pub(super) fn remaining_query_depth(&self) -> usize {
         ast::MAX_QUERY_DEPTH + 1 - self.fork_shared.query_nesting_depth.get()
+    }
+
+    /// The dialect's error for a statement that nests more queries than
+    /// [ast::MAX_QUERY_DEPTH].
+    #[cold]
+    #[inline(never)]
+    pub(super) fn query_nested_too_deeply_error(&self) -> LimboError {
+        self.catalog
+            .dialect
+            .refusal_error(crate::dialect::Refusal::QueryNestedTooDeeply)
     }
 
     pub(super) fn with_self_table_context<T>(
@@ -1003,12 +1013,6 @@ impl Drop for NestedQueryGuard<'_> {
         self.depth.set(self.depth.get() - 1);
         self.required_permissions.leave_query();
     }
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn query_nested_too_deeply_error() -> LimboError {
-    LimboError::ParseError(ast::query_nested_too_deeply_message())
 }
 
 #[derive(Debug, Clone, Copy)]

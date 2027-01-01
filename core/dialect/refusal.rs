@@ -29,6 +29,9 @@ pub enum Refusal<'a> {
     /// The recursive term of a recursive CTE calls a window function or an aggregate with OVER.
     /// SQLite never allows it. PostgreSQL runs it.
     WindowInRecursiveTerm,
+    /// The statement nests queries more deeply than [crate::ast::MAX_QUERY_DEPTH]. SQLite
+    /// has no such limit. PostgreSQL has none either: it stops when its stack is full.
+    QueryNestedTooDeeply,
     /// An ORDER BY or GROUP BY position is out of range.
     /// - `compound`: the ORDER BY of a set operation.
     PositionNotInSelectList {
@@ -195,6 +198,7 @@ impl Refusal<'_> {
             Self::CompoundColumnCount { .. }
             | Self::GroupedRecursiveTerm { .. }
             | Self::WindowInRecursiveTerm
+            | Self::QueryNestedTooDeeply
             | Self::ScalarSubqueryColumnCount { .. }
             | Self::NoConflictTarget { .. }
             | Self::SetValueCount { .. }
@@ -230,6 +234,7 @@ impl Refusal<'_> {
             Self::WindowInRecursiveTerm => {
                 "cannot use window functions in recursive queries".to_string()
             }
+            Self::QueryNestedTooDeeply => crate::ast::query_nested_too_deeply_message(),
             Self::PositionNotInSelectList {
                 clause,
                 columns,

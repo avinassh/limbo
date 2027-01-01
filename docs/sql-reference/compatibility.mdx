@@ -88,6 +88,7 @@ limits of PostgreSQL, so a statement that PostgreSQL runs can fail:
 |-------|-------|-------|
 | Nested messages in the parse tree of a statement | 4096 | `54001` `stack depth limit exceeded` |
 | Height of an expression | 100 | `54001` `stack depth limit exceeded` |
+| Depth of nested queries | 500 | `54001` `Query is nested too deeply (maximum depth 500)` |
 | Nodes that the comparisons of nested `BETWEEN` copy | 100,000 | `54001` `statement is too complex` |
 | Levels of the parser stack | 10,000 | `42601` `memory exhausted at or near ...` |
 
@@ -107,6 +108,9 @@ subquery that holds another one, and the constant or column at the bottom:
   more level. Thus `1 + (1 + (...))` gets to the limit at 50 operators.
 - `abs(abs(...))` with 99 calls, and `(SELECT (SELECT ...))` with 99
   subqueries, are at the limit.
+
+Each query in the `FROM` clause of another query is one level of the depth of
+nested queries, and so is each CTE that a query reads.
 
 PostgreSQL types the operand of `BETWEEN` one time for each of its two
 comparisons, so each `BETWEEN` in the operand of another one doubles the work.

@@ -6,9 +6,9 @@ use turso_core::LimboError;
 use turso_pg_parser::errcodes::{
     ERRCODE_AMBIGUOUS_ALIAS, ERRCODE_AMBIGUOUS_COLUMN, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
     ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_GENERATED_ALWAYS, ERRCODE_GROUPING_ERROR,
-    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_RECURSION, ERRCODE_SYNTAX_ERROR,
-    ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT, ERRCODE_UNDEFINED_TABLE,
-    ERRCODE_WINDOWING_ERROR,
+    ERRCODE_INVALID_COLUMN_REFERENCE, ERRCODE_INVALID_RECURSION, ERRCODE_STATEMENT_TOO_COMPLEX,
+    ERRCODE_SYNTAX_ERROR, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WINDOWING_ERROR,
 };
 
 /// PostgreSQL's error for `refusal`.
@@ -34,6 +34,13 @@ pub(crate) fn refusal_error(refusal: Refusal<'_>) -> LimboError {
                 None,
             )
         }
+        // PostgreSQL has no limit on the nesting of queries: it stops with this SQLSTATE when its
+        // stack is full. The limit of Turso stands in for the stack, as the other depth limits do.
+        Refusal::QueryNestedTooDeeply => sqlstate_error(
+            ERRCODE_STATEMENT_TOO_COMPLEX,
+            turso_ast::query_nested_too_deeply_message(),
+            None,
+        ),
         // PostgreSQL checks this in parseCheckAggregates (parse_agg.c).
         Refusal::GroupedRecursiveTerm { aggregates: true } => sqlstate_error(
             ERRCODE_INVALID_RECURSION,

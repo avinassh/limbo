@@ -1,0 +1,32 @@
+# Turso plans no query nested more than 500 levels deep. The PostgreSQL frontend
+# gives 54001 for it, as for each other limit of the depth of a statement.
+# PostgreSQL runs these statements: its limits are the stack and the 10,000
+# levels of the parser stack. The parser of a debug build can stop first, also
+# with 54001 but with the message of the stack limit.
+
+@database :memory:
+
+@compat-gap "syntax:from-subquery"
+test nested-subqueries-in-from-past-the-limit {
+    SELECT * FROM {{repeat:500:(SELECT * FROM }} (SELECT 1) s{{repeat:500:) s}};
+}
+expect {
+    1
+}
+@sqlstate 54001
+expect @tursopg error {
+    Query is nested too deeply \(maximum depth 500\)|stack depth limit exceeded
+}
+
+# Each level is two queries: the query of the CTE and the query that reads it.
+@compat-gap "syntax:with"
+test nested-ctes-past-the-limit {
+    SELECT * FROM {{repeat:250:(WITH c AS (SELECT * FROM }} (SELECT 1) s{{repeat:250:) SELECT * FROM c) s}};
+}
+expect {
+    1
+}
+@sqlstate 54001
+expect @tursopg error {
+    Query is nested too deeply \(maximum depth 500\)|stack depth limit exceeded
+}

@@ -116,7 +116,7 @@ pub(super) fn plan_windows(
 
     // Each window that survives the rewrite adds one nested SELECT.
     if windows.len() > remaining_query_depth {
-        return Err(super::emitter::query_nested_too_deeply_error());
+        return Err(resolver.query_nested_too_deeply_error());
     }
 
     if !windows.is_empty() {

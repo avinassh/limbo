@@ -63,6 +63,33 @@ fn a_chain_of_one_operator_gets_one_level_for_each_operator() {
     });
 }
 
+/// The planner refuses a query nested more than 500 levels deep. A chain of
+/// CTEs nests in the plan and not in the parse tree, so each build gets to
+/// the limit. The PostgreSQL frontend gives 54001, as for each other depth
+/// limit, and not the syntax error 42601.
+#[test]
+fn a_query_nested_past_the_limit_is_a_depth_error() {
+    on_stack(ROOMY_STACK, |conn| {
+        let chain = |ctes: usize| {
+            let links: Vec<String> = (1..=ctes)
+                .map(|i| format!("c{i} AS (SELECT x FROM c{})", i - 1))
+                .collect();
+            format!(
+                "WITH c0 AS (SELECT 1 AS x), {} SELECT x FROM c{ctes}",
+                links.join(", ")
+            )
+        };
+        assert_eq!(value(conn, &chain(499)), "1");
+        let err = conn.execute(chain(500)).unwrap_err();
+        assert_eq!(err.sqlstate, "54001", "{err}");
+        assert_eq!(
+            err.message,
+            "Query is nested too deeply (maximum depth 500)"
+        );
+        conn.execute("SELECT 42::bigint").unwrap();
+    });
+}
+
 /// PostgreSQL types the operand of BETWEEN once for each of its two
 /// comparisons, so each nested BETWEEN doubles the work. 33 levels took all
 /// the memory and stopped the process. The typer stops at a budget of copied
