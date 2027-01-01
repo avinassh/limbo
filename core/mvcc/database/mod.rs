@@ -6,7 +6,7 @@ use crate::ast::SortOrder;
 use crate::connection::DeferredFkViolations;
 use crate::dialect::catalog::{StateRows, StoredSchema, StoredSchemaRow};
 use crate::mvcc::clock::LogicalClock;
-use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
+use crate::mvcc::cursor::{counted_mvcc_iterator, TableRowsIterator};
 use crate::mvcc::sqlite_schema_row::SqliteSchemaRow;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -71,9 +71,11 @@ use tracing::Level;
 use turso_macros::spec;
 
 pub mod checkpoint;
+mod table_rows;
 #[cfg(not(nightly))]
 mod version_chain;
 pub use checkpoint::{sqlite_schema_btree_identity, CheckpointState, CheckpointStateMachine};
+pub use table_rows::{RowEntry, RowRange, TableRows, VersionSlot};
 
 mod group_commit;
 mod replayed_schema;
@@ -160,15 +162,13 @@ impl<A: ConcurrentAllocator> RowVersionAllocator for A {
 }
 
 pub type RowVersionChain<A = TursoAllocator> = <A as RowVersionAllocator>::RowVersionChain;
-pub type RowVersions<A = TursoAllocator> = Arc<RwLock<RowVersionChain<A>>>;
-type TableRowEntry<'a, A = TursoAllocator> = Entry<'a, RowID, RowVersions<A>, BasicComparator, A>;
+pub type RowVersions<A = TursoAllocator> = Arc<VersionSlot<RowVersionChain<A>>>;
+type TableRowEntry<'a, A = TursoAllocator> = RowEntry<'a, A>;
 type TxEntry<'a, A = TursoAllocator> = Entry<'a, TxID, Transaction<A>, BasicComparator, A>;
 type IndexRowEntry<'a, A = TursoAllocator> =
     Entry<'a, Arc<SortableIndexKey>, RowVersions<A>, BasicComparator, A>;
 type IndexRowsEntry<'a, A = TursoAllocator> =
     Entry<'a, MVTableId, IndexRowsMap<A>, BasicComparator, A>;
-type TableRowIterator<'a, A = TursoAllocator> =
-    Box<dyn Iterator<Item = TableRowEntry<'a, A>> + Send + Sync + 'a>;
 
 /// Per-index map of sortable keys to their version chains, stored as the
 /// values of [`MvStore::index_rows`].
@@ -4724,7 +4724,7 @@ pub struct GcDebugSnapshot {
 /// A multi-version concurrency control database.
 #[derive(Debug)]
 pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
-    pub rows: SkipMap<RowID, RowVersions<A>, BasicComparator, A>,
+    pub rows: TableRows<A>,
     /// Table ID is an opaque identifier that is only meaningful to the MV store.
     /// Each checkpointed MVCC table corresponds to a single B-tree on the pager,
     /// which naturally has a root page.
@@ -4969,7 +4969,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // table id 1 / root page 1 is always sqlite_schema.
         table_id_to_rootpage.try_insert(SQLITE_SCHEMA_MVCC_TABLE_ID, RootEntry::live(Some(1)))?;
         Ok(Self {
-            rows: SkipMap::new_in(alloc.clone()),
+            rows: TableRows::new_in(alloc.clone()),
             table_id_to_rootpage,
             index_rows: SkipMap::new_in(alloc.clone()),
             index_rows_epoch: AtomicU64::new(0),
@@ -6529,7 +6529,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         take_payload: bool,
         direction: IterationDirection,
         snapshot: MvccReadSnapshot,
-        table_iterator: &mut Option<MvccIterator<'static, RowID, A>>,
+        table_iterator: &mut Option<TableRowsIterator<A>>,
         work: CursorWorkRef<'_>,
     ) -> Option<(RowID, RowVersions<A>, Option<Row>)> {
         let table_id = start.table_id;
@@ -6551,19 +6551,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 };
                 create_seek_range(start, direction)
             };
+            // SAFETY: the cursor that keeps the iterator holds an `Arc` of the store.
+            let rows = unsafe { self.rows.range(range).extend_lifetime() };
             match direction {
-                IterationDirection::Forwards => {
-                    Box::new(self.rows.range(range)) as TableRowIterator<'_, A>
-                }
-                IterationDirection::Backwards => {
-                    Box::new(self.rows.range(range).rev()) as TableRowIterator<'_, A>
-                }
+                IterationDirection::Forwards => Box::new(rows) as TableRowsIterator<A>,
+                IterationDirection::Backwards => Box::new(rows.rev()) as TableRowsIterator<A>,
             }
         };
-        *table_iterator = Some(counted_mvcc_iterator(
-            static_iterator_hack!(iter_box, RowID, A),
-            work,
-        ));
+        *table_iterator = Some(counted_mvcc_iterator(iter_box, work));
 
         let mv_store_iterator = table_iterator
             .as_mut()
@@ -8729,12 +8724,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .min(*self.backfill_floor.read())
             .min(reader_mark_floor);
 
-        let mut next_entry = self.rows.front();
-        while let Some(entry) = next_entry {
-            // The next entry is read before `entry` can be unlinked below: the
-            // next entry of an unlinked entry takes a search from the head of
-            // the list, and this loop unlinks most entries in a checkpoint.
-            next_entry = entry.next();
+        // The iterator goes on past the last key it gave out, so the loop can unlink
+        // the entry that it is at.
+        for entry in self.rows.iter() {
             // GC floor: retain rows of a freshly-materialized btree not yet visible to all readers.
             if self.rootpage_gc_protected(&entry.key().table_id, min_reader_mark) {
                 continue;
@@ -9026,7 +9018,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ) -> Result<TableRowEntry<'_, A>, TryReserveError> {
         let alloc = self.alloc.clone();
         self.rows.try_get_or_insert_with(id, move || {
-            Arc::new(RwLock::new(<RowVersionChain<A> as TursoVecInExt<
+            Arc::new(VersionSlot::new(<RowVersionChain<A> as TursoVecInExt<
                 RowVersion,
                 A,
             >>::new_in(alloc)))
@@ -9147,7 +9139,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.bump_index_rows_epoch();
         let alloc = self.alloc.clone();
         let entry = index.try_get_or_insert_with(key, move || {
-            Arc::new(RwLock::new(<RowVersionChain<A> as TursoVecInExt<
+            Arc::new(VersionSlot::new(<RowVersionChain<A> as TursoVecInExt<
                 RowVersion,
                 A,
             >>::new_in(alloc)))

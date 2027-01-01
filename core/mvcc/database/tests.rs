@@ -65,7 +65,8 @@ impl FailOnDemandAlloc {
 #[test]
 fn write_set_take_transfers_entries_without_cloning() {
     let mut write_set = WriteSet::<TursoAllocator>::new();
-    let row_versions: RowVersions<TursoAllocator> = Arc::new(RwLock::new(empty_version_chain()));
+    let row_versions: RowVersions<TursoAllocator> =
+        Arc::new(VersionSlot::new(empty_version_chain()));
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
 
     write_set.push(row_id, Arc::clone(&row_versions));
@@ -86,7 +87,8 @@ fn write_set_take_transfers_entries_without_cloning() {
 #[should_panic(expected = "write set cannot be modified unless transaction is active")]
 fn aborted_transaction_rejects_write_set_insert() {
     let tx = new_tx(1, 1, TransactionState::Aborted);
-    let row_versions: RowVersions<TursoAllocator> = Arc::new(RwLock::new(empty_version_chain()));
+    let row_versions: RowVersions<TursoAllocator> =
+        Arc::new(VersionSlot::new(empty_version_chain()));
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
 
     tx.add_to_write_set(row_id, row_versions);
@@ -1758,7 +1760,7 @@ fn test_index_shadow_scan_no_spurious_dep_on_stepped_over_key() {
         .get_or_create_index_rows(table_id)
         .unwrap()
         .value()
-        .insert(key20, Arc::new(RwLock::new(tombstone_versions)));
+        .insert(key20, Arc::new(VersionSlot::new(tombstone_versions)));
 
     let mut scan = IndexShadowScan::default();
     // B-tree key 10: scan seeds at the first index key >= 10 (key 20), which is
@@ -2494,7 +2496,7 @@ fn transaction_display() {
     let tx_id = 42;
     let begin_ts = 20250914;
 
-    let empty_versions = || Arc::new(RwLock::new(empty_version_chain()));
+    let empty_versions = || Arc::new(VersionSlot::new(empty_version_chain()));
     let write_set = Mutex::new({
         let mut write_set: WriteSet = WriteSet::new();
         write_set.push(RowID::new((-2).into(), RowKey::Int(11)), empty_versions());

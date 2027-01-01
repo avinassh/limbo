@@ -6,7 +6,7 @@ use crate::dialect::catalog::StateRows;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
     DeleteRowStateMachine, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey, RowVersion,
-    RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
+    RowVersions, SortableIndexKey, TableRows, TxTimestampOrID, WalPos, WriteRowStateMachine,
     MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
 use crate::mvcc::index_layouts::IndexLayouts;
@@ -45,6 +45,7 @@ use strum::EnumCount;
 use turso_macros::spec;
 
 use super::lookup_tx_state;
+use super::table_rows::RowCursor;
 /// A checkpoint step that walks rows yields after it has visited this many, so that a large
 /// store does not keep the caller from doing other work.
 pub const COLLECT_PREEMPTION_THRESHOLD: usize = 1024;
@@ -166,6 +167,60 @@ fn last_key_of_first_table<V, A: SkiplistAllocator>(
         .inner
         .next_back(guard)
         .map(|last| CollectEntry::new(last, guard).key().clone());
+    Some(last.unwrap_or_else(|| first.key().clone()))
+}
+
+/// [`walk_table_keys`] over the table rows of the store.
+fn walk_table_rows<A: ConcurrentAllocator>(
+    map: &TableRows<A>,
+    cursor: &mut TableWalkCursor,
+    bounds: (Bound<RowID>, Bound<RowID>),
+    mut visit: impl FnMut(&RowID, &RowVersions<A>) -> Result<bool>,
+) -> Result<bool> {
+    loop {
+        let lower = match &cursor.last_visited {
+            None => bounds.0.clone(),
+            Some(last) if cursor.table_is_done() => match next_table_start(last.table_id) {
+                Some(start) => Bound::Included(start),
+                None => return Ok(false),
+            },
+            Some(last) => Bound::Excluded(last.clone()),
+        };
+        if cursor.table_end.is_none() || cursor.table_is_done() {
+            let Some(table_end) = last_row_of_first_table(map, (lower.clone(), bounds.1.clone()))
+            else {
+                return Ok(false);
+            };
+            cursor.table_end = Some(table_end);
+        }
+        let table_end = cursor.table_end.clone().expect("set above");
+        for entry in map.range((lower, Bound::Included(table_end.clone()))) {
+            cursor.last_visited = Some(entry.key().clone());
+            if visit(entry.key(), entry.value())? {
+                return Ok(true);
+            }
+        }
+        cursor.last_visited = Some(table_end);
+    }
+}
+
+/// [`last_key_of_first_table`] over the table rows of the store.
+fn last_row_of_first_table<A: ConcurrentAllocator>(
+    map: &TableRows<A>,
+    bounds: (Bound<RowID>, Bound<RowID>),
+) -> Option<RowID> {
+    let first = map.range(bounds).next()?;
+    let table_bounds = (
+        Bound::Included(first.key().clone()),
+        match next_table_start(first.key().table_id) {
+            Some(start) => Bound::Excluded(start),
+            None => Bound::Unbounded,
+        },
+    );
+    let last = map
+        .range(table_bounds)
+        .next_back()
+        .map(|last| last.key().clone());
     Some(last.unwrap_or_else(|| first.key().clone()))
 }
 
@@ -1273,9 +1328,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     fn collect_table_rows_from_store(&mut self, processed: &mut usize) -> Result<bool> {
         let bounds = self.collect_table_bounds();
         let mvstore = self.mvstore.clone();
-        let guard = epoch::pin();
         let mut cursor = std::mem::take(&mut self.collect_table_cursor);
-        let result = walk_table_keys(&mvstore.rows, &guard, &mut cursor, bounds, |key, chain| {
+        let result = walk_table_rows(&mvstore.rows, &mut cursor, bounds, |key, chain| {
             tracing::trace!("collecting {key:?}");
             let row_versions = chain.read();
             self.collect_table_row_versions(key, &row_versions)?;
@@ -1290,7 +1344,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         let bounds = self.collect_table_bounds();
         let mvstore = self.mvstore.clone();
         let guard = epoch::pin();
-        let mut rows = LockstepCursor::new(&mvstore.rows, &guard);
+        let mut rows = RowCursor::new(&mvstore.rows);
         let mut cursor = std::mem::take(&mut self.collect_table_cursor);
         let result = walk_table_keys(
             &mvstore.checkpoint_dirty_table_keys,
@@ -2254,8 +2308,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         // lookup searches from the head of the map. `seek` also finds a row
         // that the cursor has passed, as at the start of the next table.
         let mvstore = self.mvstore.clone();
-        let guard = epoch::pin();
-        let mut rows = LockstepCursor::new(&mvstore.rows, &guard);
+        let mut rows = RowCursor::new(&mvstore.rows);
         while index < total {
             let current = index;
             index += 1;
@@ -4586,9 +4639,10 @@ mod tests {
             >>::new_in(crate::alloc::DynAllocator::default());
         let stamp = version_stamp(&version);
         versions.push(version);
-        mvstore
-            .rows
-            .insert(key.clone(), Arc::new(RwLock::new(versions)));
+        mvstore.rows.insert(
+            key.clone(),
+            Arc::new(crate::mvcc::database::VersionSlot::new(versions)),
+        );
         mvstore.mark_checkpoint_dirty_key(&key, stamp).unwrap();
     }
 
@@ -4615,7 +4669,10 @@ mod tests {
                 crate::alloc::DynAllocator,
             >>::new_in(crate::alloc::DynAllocator::default());
         versions.push(version);
-        mvstore.rows.insert(key, Arc::new(RwLock::new(versions)));
+        mvstore.rows.insert(
+            key,
+            Arc::new(crate::mvcc::database::VersionSlot::new(versions)),
+        );
     }
 
     fn dirty_table_key(

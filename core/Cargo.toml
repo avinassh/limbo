@@ -118,6 +118,7 @@ strum = { workspace = true }
 parking_lot = { workspace = true, features = ["arc_lock"] }
 crossbeam-epoch = "0.9.18"
 crossbeam-utils = "0.8.21"
+bbtree = { version = "=0.2.3", default-features = false, features = ["std"] }
 tracing = { workspace = true }
 ryu = "1.0.19"
 uncased = "0.9.10"

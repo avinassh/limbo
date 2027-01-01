@@ -6,8 +6,8 @@ use turso_macros::spec;
 
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
-    RowKey, RowVersions, SortableIndexKey, TransactionState, TxSharedState,
+    create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row,
+    RowEntry, RowID, RowKey, RowVersions, SortableIndexKey, TransactionState, TxSharedState,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -327,6 +327,11 @@ pub(super) type MvccEntry<'l, T, A = TursoAllocator> =
 pub(super) type MvccIterator<'l, T, A = TursoAllocator> =
     Box<dyn Iterator<Item = MvccEntry<'l, T, A>> + Send + Sync>;
 
+/// An iterator over entries of [`MvStore::rows`] that a cursor keeps. See
+/// [`crate::mvcc::database::RowRange::extend_lifetime`] for the `'static`.
+pub(super) type TableRowsIterator<A = TursoAllocator> =
+    Box<dyn Iterator<Item = RowEntry<'static, A>> + Send + Sync>;
+
 /// Extends the lifetime of a SkipMap iterator to `'static`.
 ///
 /// # Why a macro instead of a function?
@@ -376,10 +381,10 @@ pub(crate) use static_iterator_hack;
 /// and one examined entry for each entry that it returns. All MvStore iterators of
 /// cursors go through this function, so the counts do not depend on each call site.
 /// In release builds it returns `iter` unchanged.
-pub(super) fn counted_mvcc_iterator<T: 'static, A: ConcurrentAllocator>(
-    iter: MvccIterator<'static, T, A>,
+pub(super) fn counted_mvcc_iterator<E: 'static>(
+    iter: Box<dyn Iterator<Item = E> + Send + Sync>,
     work: CursorWorkRef<'_>,
-) -> MvccIterator<'static, T, A> {
+) -> Box<dyn Iterator<Item = E> + Send + Sync> {
     work.mvcc_seek();
     #[cfg(debug_assertions)]
     {
@@ -562,7 +567,7 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     yield_instance_id: u64,
     current_pos: CursorPosition<A>,
     /// Stateful MVCC table iterator if this is a table cursor.
-    table_iterator: Option<MvccIterator<'static, RowID, A>>,
+    table_iterator: Option<TableRowsIterator<A>>,
     /// Stateful MVCC index iterator if this is an index cursor.
     index_iterator: Option<MvccIterator<'static, Arc<SortableIndexKey>, A>>,
     mv_cursor_type: MvccCursorType,
@@ -1428,7 +1433,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     #[inline(always)]
     fn skip_hidden_table_entries(
         db: &MvStore<Clock, A>,
-        iter: &mut MvccIterator<'static, RowID, A>,
+        iter: &mut TableRowsIterator<A>,
         snapshot: MvccReadSnapshot,
         table_id: MVTableId,
         take_payload: bool,
@@ -1646,15 +1651,14 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     }))),
                 };
                 let range = range(start, end.map(row_id), dir);
-                let iter_box: Box<dyn Iterator<Item = MvccEntry<'_, RowID, A>> + Send + Sync> =
-                    match dir {
-                        IterationDirection::Forwards => Box::new(self.db.rows.range(range)),
-                        IterationDirection::Backwards => Box::new(self.db.rows.range(range).rev()),
-                    };
-                self.table_iterator = Some(counted_mvcc_iterator(
-                    static_iterator_hack!(iter_box, RowID, A),
-                    cursor_work(&self.work),
-                ));
+                // SAFETY: the cursor holds an `Arc` of the store while it keeps the iterator.
+                let rows = unsafe { self.db.rows.range(range).extend_lifetime() };
+                let iter_box: TableRowsIterator<A> = match dir {
+                    IterationDirection::Forwards => Box::new(rows),
+                    IterationDirection::Backwards => Box::new(rows.rev()),
+                };
+                self.table_iterator =
+                    Some(counted_mvcc_iterator(iter_box, cursor_work(&self.work)));
             }
             MvccCursorType::Index(_) => {
                 // The skip list compares each key on the search path and each key of the

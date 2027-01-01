@@ -1,0 +1,783 @@
+//! [`TableRows`]: the map of [`MvStore::rows`](super::MvStore::rows), from the row id of a
+//! table row to its version chain, on concurrent B+-trees ([`bbtree::BBTreeMap`]).
+//!
+//! Each table has its own B+-tree, keyed by the integer row id, and a directory maps the
+//! table id to the tree. A table row always has an integer row id ([`RowKey::Int`]),
+//! because the store does not support WITHOUT ROWID tables.
+//!
+//! One tree for all tables, keyed by the table id and the row id together, is slower. A
+//! B+-tree node compares the search key with 2 bytes of each key, after the bytes that
+//! all keys below the node share. The root and the nodes on the edges of the tree take
+//! the bytes that all keys of the tree share. With more than one table, the 2 bytes
+//! after those are the last byte of the table id and the first byte of the row id, which
+//! are the same for nearly all rows of a table. Then each search in those nodes must
+//! read the full keys, in the leaves. In a tree of one table, the 2 bytes are bytes of
+//! the row ids that are different.
+//!
+//! The directory never removes a tree, so a reference to a tree is valid as long as the
+//! map. A table that is dropped keeps an empty tree until the map is dropped.
+//!
+//! The B+-tree gives out no references into its nodes. So a lookup and an iterator give
+//! out a [`RowEntry`], which holds a clone of the key and of the `Arc` of the chain. A
+//! writer that locks a chain must check [`RowEntry::is_removed`] after it gets the lock,
+//! as with the skip list that the map replaces: the flag is in the chain
+//! ([`VersionSlot`]), and [`RowEntry::remove`] sets it when it takes the chain out of
+//! the map.
+//!
+//! No closure that the map runs while it holds a leaf latch takes another lock. GC locks
+//! a chain and then removes it from the map, so a closure that locked a chain under a
+//! leaf latch could deadlock with GC.
+
+use std::ops::{Bound, ControlFlow, Deref, RangeBounds, RangeInclusive};
+use std::ptr::NonNull;
+
+use crate::alloc::{ConcurrentAllocator, Layout, TryReserveError};
+use crate::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::Arc;
+use crate::sync::RwLock;
+
+use super::{MVTableId, RowID, RowKey, RowVersions};
+
+/// The version chain of a row in a lock, and whether GC took the chain out of the map
+/// that held it. [`super::RowVersions`] is an `Arc` of it. It dereferences to the lock,
+/// so `versions.read()` and `versions.write()` lock the chain.
+pub struct VersionSlot<C> {
+    chain: RwLock<C>,
+    /// Set when the chain was removed from [`TableRows`], after the removal. A remover
+    /// that holds the write lock of the chain sets it before it lets the lock go, so a
+    /// writer that gets the lock after that sees it.
+    unlinked: AtomicBool,
+}
+
+impl<C> VersionSlot<C> {
+    pub fn new(chain: C) -> Self {
+        Self {
+            chain: RwLock::new(chain),
+            unlinked: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the chain was removed from the map that held it.
+    fn is_unlinked(&self) -> bool {
+        self.unlinked.load(Ordering::Acquire)
+    }
+
+    fn mark_unlinked(&self) {
+        self.unlinked.store(true, Ordering::Release);
+    }
+}
+
+impl<C> Deref for VersionSlot<C> {
+    type Target = RwLock<C>;
+
+    fn deref(&self) -> &RwLock<C> {
+        &self.chain
+    }
+}
+
+impl<C: std::fmt::Debug> std::fmt::Debug for VersionSlot<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VersionSlot")
+            .field("chain", &self.chain)
+            .field("unlinked", &self.is_unlinked())
+            .finish()
+    }
+}
+
+/// Gives the pages of the B+-trees from a Turso allocator.
+#[derive(Clone)]
+struct PageAllocator<A>(A);
+
+// SAFETY: every method forwards to `A`, whose `Allocator` contract gives the same
+// guarantees: the pages are valid, zeroed where asked, and taken back by any clone. A
+// `ConcurrentAllocator` does not unwind, and a clone of it is the same allocator.
+unsafe impl<A: ConcurrentAllocator> bbtree::Allocator for PageAllocator<A> {
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<u8>, bbtree::AllocError> {
+        self.0
+            .allocate_zeroed(layout)
+            .map(|block| block.cast::<u8>())
+            .map_err(|_| bbtree::AllocError)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: the caller gives back a block that `allocate_zeroed` handed out for
+        // `layout`, from `self.0` or a clone of it.
+        unsafe { self.0.deallocate(ptr, layout) }
+    }
+}
+
+/// The rows of one table, keyed by row id.
+type RowTree<A> = bbtree::BBTreeMap<i64, RowVersions<A>, bbtree::Auto, PageAllocator<A>>;
+
+/// A tree of the directory. The [`TableRows`] that holds it in its directory owns it,
+/// and frees it when it is dropped.
+struct TreeRef<A: ConcurrentAllocator>(NonNull<RowTree<A>>);
+
+impl<A: ConcurrentAllocator> Clone for TreeRef<A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<A: ConcurrentAllocator> Copy for TreeRef<A> {}
+
+// SAFETY: a `TreeRef` is a shared reference to a tree, and the thread that drops the
+// directory frees the tree. So it can go to other threads when the tree can be shared
+// and sent.
+unsafe impl<A: ConcurrentAllocator> Send for TreeRef<A> where RowTree<A>: Send + Sync {}
+// SAFETY: as for `Send`: a shared `TreeRef` gives only shared references to the tree.
+unsafe impl<A: ConcurrentAllocator> Sync for TreeRef<A> where RowTree<A>: Send + Sync {}
+
+type Directory<A> = bbtree::BBTreeMap<i64, TreeRef<A>, bbtree::Auto, PageAllocator<A>>;
+
+/// The row id of `id`. Only table rows go into the map, and they have integer row ids.
+#[inline]
+fn row_of(id: &RowID) -> i64 {
+    match id.row_id {
+        RowKey::Int(row_id) => row_id,
+        RowKey::Record(_) => panic!("a table row has an integer row id: {id:?}"),
+    }
+}
+
+/// The first table and the first row id in it that a range starting at `bound` holds,
+/// or `None` if no row id is at or after `bound`. A record key orders after all the
+/// integer keys of its table and before the next table.
+fn range_start(bound: Bound<&RowID>) -> Option<(i64, i64)> {
+    let next_table = |id: &RowID| Some((id.table_id.0.checked_add(1)?, i64::MIN));
+    match bound {
+        Bound::Unbounded => Some((i64::MIN, i64::MIN)),
+        Bound::Included(id) => match id.row_id {
+            RowKey::Int(row_id) => Some((id.table_id.0, row_id)),
+            RowKey::Record(_) => next_table(id),
+        },
+        Bound::Excluded(id) => match id.row_id {
+            RowKey::Int(i64::MAX) | RowKey::Record(_) => next_table(id),
+            RowKey::Int(row_id) => Some((id.table_id.0, row_id + 1)),
+        },
+    }
+}
+
+/// The last table and the last row id in it that a range ending at `bound` holds, or
+/// `None` if no row id is at or before `bound`.
+fn range_end(bound: Bound<&RowID>) -> Option<(i64, i64)> {
+    match bound {
+        Bound::Unbounded => Some((i64::MAX, i64::MAX)),
+        Bound::Included(id) => Some((id.table_id.0, row_of_end(id))),
+        Bound::Excluded(id) => match id.row_id {
+            RowKey::Int(i64::MIN) => Some((id.table_id.0.checked_sub(1)?, i64::MAX)),
+            RowKey::Int(row_id) => Some((id.table_id.0, row_id - 1)),
+            RowKey::Record(_) => Some((id.table_id.0, i64::MAX)),
+        },
+    }
+}
+
+/// The last row id that a range ending at `id`, included, holds in the table of `id`.
+fn row_of_end(id: &RowID) -> i64 {
+    match id.row_id {
+        RowKey::Int(row_id) => row_id,
+        RowKey::Record(_) => i64::MAX,
+    }
+}
+
+/// The map from the row id of a table row to its version chain. See the module
+/// documentation.
+pub struct TableRows<A: ConcurrentAllocator> {
+    /// The tree of each table that has had a row in the map. Trees are never removed.
+    tables: Directory<A>,
+    alloc: A,
+}
+
+impl<A: ConcurrentAllocator> TableRows<A> {
+    pub fn new_in(alloc: A) -> Self {
+        Self {
+            tables: bbtree::BBTreeMap::new_in(PageAllocator(alloc.clone())),
+            alloc,
+        }
+    }
+
+    /// The tree of `table_id`, if the table has one.
+    #[inline]
+    fn table(&self, table_id: MVTableId) -> Option<&RowTree<A>> {
+        let tree = self.tables.get_copied(&table_id.0)?;
+        // SAFETY: the directory keeps its trees until `self` is dropped.
+        Some(unsafe { tree.0.as_ref() })
+    }
+
+    /// The tree of `table_id`, after it adds one if the table has none.
+    fn table_or_insert(&self, table_id: MVTableId) -> Result<&RowTree<A>, TryReserveError> {
+        if let Some(tree) = self.table(table_id) {
+            return Ok(tree);
+        }
+        let fresh = NonNull::from(Box::leak(Box::new(RowTree::new_in(PageAllocator(
+            self.alloc.clone(),
+        )))));
+        let held = self
+            .tables
+            .get_or_insert(table_id.0, TreeRef(fresh), |_, held| *held);
+        if !matches!(&held, Ok(held) if held.0 == fresh) {
+            // Another thread added a tree first, or the directory has no room.
+            // SAFETY: `fresh` came from `Box::leak` above, and the directory does not
+            // hold it.
+            drop(unsafe { Box::from_raw(fresh.as_ptr()) });
+        }
+        let held = held.map_err(|_| TryReserveError)?;
+        // SAFETY: the directory keeps its trees until `self` is dropped.
+        Ok(unsafe { held.0.as_ref() })
+    }
+
+    /// The entry of `id`, if the map holds one.
+    #[inline]
+    pub fn get(&self, id: &RowID) -> Option<RowEntry<'_, A>> {
+        let tree = self.table(id.table_id)?;
+        let value = tree.get_cloned(&row_of(id))?;
+        Some(RowEntry {
+            tree,
+            key: id.clone(),
+            value,
+        })
+    }
+
+    /// The entry of `id`, after it inserts the chain that `make` returns if the map holds
+    /// none.
+    pub fn try_get_or_insert_with(
+        &self,
+        id: RowID,
+        make: impl FnOnce() -> RowVersions<A>,
+    ) -> Result<RowEntry<'_, A>, TryReserveError> {
+        let tree = self.table_or_insert(id.table_id)?;
+        // One descent: the insert takes the chain before it knows whether the row has one.
+        // A chain that holds no version costs one small allocation, less than a second
+        // descent for each new row.
+        let value = tree
+            .get_or_insert(row_of(&id), make(), |_, value| value.clone())
+            .map_err(|_| TryReserveError)?;
+        Ok(RowEntry {
+            tree,
+            key: id,
+            value,
+        })
+    }
+
+    /// Inserts `value` as the chain of `id`, and returns the chain it replaces.
+    pub fn insert(&self, id: RowID, value: RowVersions<A>) -> Option<RowVersions<A>> {
+        let old = self
+            .table_or_insert(id.table_id)
+            .ok()
+            .and_then(|tree| tree.insert(row_of(&id), value).ok())
+            .unwrap_or_else(|| panic!("{}", crate::alloc::ALLOC_ERR_MSG));
+        if let Some(old) = &old {
+            old.mark_unlinked();
+        }
+        old
+    }
+
+    /// Removes the entry of `id`, and returns it.
+    pub fn remove(&self, id: &RowID) -> Option<RowEntry<'_, A>> {
+        let tree = self.table(id.table_id)?;
+        let (_, value) = tree.remove_entry(&row_of(id))?;
+        value.mark_unlinked();
+        Some(RowEntry {
+            tree,
+            key: id.clone(),
+            value,
+        })
+    }
+
+    /// The entries whose row ids lie in `range`, in order, and in reverse from the back.
+    /// The iterator holds no latch between its steps: an entry that another thread
+    /// inserts or removes meanwhile may or may not show, and an entry present for the
+    /// whole walk shows once.
+    pub fn range(&self, range: impl RangeBounds<RowID>) -> RowRange<'_, A> {
+        let bounds = match (
+            range_start(range.start_bound()),
+            range_end(range.end_bound()),
+        ) {
+            (Some(start), Some(end)) if start.0 <= end.0 => Some((start, end)),
+            _ => None,
+        };
+        RowRange {
+            map: self,
+            start: bounds.map_or((0, 0), |(start, _)| start),
+            end: bounds.map_or((0, 0), |(_, end)| end),
+            pending: bounds.map(|(start, end)| (start.0, end.0)),
+            front: None,
+            back: None,
+        }
+    }
+
+    /// All the entries, in order.
+    pub fn iter(&self) -> RowRange<'_, A> {
+        self.range(..)
+    }
+
+    /// The trees of all the tables, in the order of their table ids.
+    fn trees(&self) -> Vec<&RowTree<A>> {
+        let mut trees = Vec::new();
+        self.tables.scan::<i64, ()>(.., |_, tree| {
+            // SAFETY: the directory keeps its trees until `self` is dropped.
+            trees.push(unsafe { tree.0.as_ref() });
+            ControlFlow::Continue(())
+        });
+        trees
+    }
+
+    /// Whether the map holds no entry, at some moment during the call for each table.
+    pub fn is_empty(&self) -> bool {
+        self.trees().into_iter().all(RowTree::is_empty)
+    }
+
+    /// The number of entries. Walks the whole map: not for hot paths.
+    pub fn len(&self) -> usize {
+        let mut len = 0;
+        for tree in self.trees() {
+            tree.scan::<i64, ()>(.., |_, _| {
+                len += 1;
+                ControlFlow::Continue(())
+            });
+        }
+        len
+    }
+
+    /// Removes all the entries.
+    pub fn clear(&self) {
+        for entry in self.iter() {
+            entry.remove();
+        }
+    }
+}
+
+impl<A: ConcurrentAllocator> Drop for TableRows<A> {
+    fn drop(&mut self) {
+        let mut trees = Vec::new();
+        self.tables.scan::<i64, ()>(.., |_, tree| {
+            trees.push(*tree);
+            ControlFlow::Continue(())
+        });
+        for tree in trees {
+            // SAFETY: each tree came from `Box::leak` in `table_or_insert`, and the
+            // directory holds it once. Nothing uses it after the map is dropped.
+            drop(unsafe { Box::from_raw(tree.0.as_ptr()) });
+        }
+    }
+}
+
+impl<A: ConcurrentAllocator> std::fmt::Debug for TableRows<A> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.iter().map(|entry| (entry.key, entry.value)))
+            .finish()
+    }
+}
+
+/// An entry of [`TableRows`]: the row id and a clone of the `Arc` of its chain.
+pub struct RowEntry<'a, A: ConcurrentAllocator> {
+    /// The tree of the table of the row.
+    tree: &'a RowTree<A>,
+    key: RowID,
+    value: RowVersions<A>,
+}
+
+impl<'a, A: ConcurrentAllocator> RowEntry<'a, A> {
+    #[inline]
+    pub fn key(&self) -> &RowID {
+        &self.key
+    }
+
+    #[inline]
+    pub fn value(&self) -> &RowVersions<A> {
+        &self.value
+    }
+
+    /// Whether the chain of the entry was removed from the map. A writer that locks the
+    /// chain checks it after it gets the lock: GC removes a chain only while it holds the
+    /// write lock of the chain.
+    #[inline]
+    pub(super) fn is_removed(&self) -> bool {
+        self.value.is_unlinked()
+    }
+
+    /// Removes the entry from the map if the map still holds this chain for its row id.
+    /// Returns whether it did.
+    pub fn remove(&self) -> bool {
+        let removed = self
+            .tree
+            .remove_if(&row_of(&self.key), |_, held| Arc::ptr_eq(held, &self.value))
+            .is_some();
+        if removed {
+            self.value.mark_unlinked();
+        }
+        removed
+    }
+}
+
+type RowsOfTable<'a, A> = bbtree::bbtree_map::RangeCloned<
+    'a,
+    i64,
+    RowVersions<A>,
+    bbtree::Auto,
+    PageAllocator<A>,
+    i64,
+    RangeInclusive<i64>,
+>;
+
+/// A walk over the rows of one table.
+struct TableWalk<'a, A: ConcurrentAllocator> {
+    table_id: MVTableId,
+    tree: &'a RowTree<A>,
+    rows: RowsOfTable<'a, A>,
+}
+
+impl<'a, A: ConcurrentAllocator> TableWalk<'a, A> {
+    #[inline]
+    fn entry(&self, (row_id, value): (i64, RowVersions<A>)) -> RowEntry<'a, A> {
+        RowEntry {
+            tree: self.tree,
+            key: RowID::new(self.table_id, RowKey::Int(row_id)),
+            value,
+        }
+    }
+}
+
+/// The iterator of [`TableRows::range`]. It walks one table at a time from each end.
+/// When no table is left between the ends, both ends walk the same table, with one
+/// iterator of the tree.
+pub struct RowRange<'a, A: ConcurrentAllocator> {
+    map: &'a TableRows<A>,
+    /// The first table of the range and the first row id in it.
+    start: (i64, i64),
+    /// The last table of the range and the last row id in it.
+    end: (i64, i64),
+    /// The first and the last table id, both included, of the tables that neither end
+    /// has walked yet. `None` if no table is left.
+    pending: Option<(i64, i64)>,
+    front: Option<TableWalk<'a, A>>,
+    back: Option<TableWalk<'a, A>>,
+}
+
+impl<'a, A: ConcurrentAllocator> RowRange<'a, A> {
+    /// The same iterator, with the lifetime of the map extended to `'static`.
+    ///
+    /// # Safety
+    ///
+    /// The map must outlive the returned iterator and the entries that it gives. An
+    /// `MvStore` keeps its map until it is dropped, so this holds when the caller holds
+    /// an `Arc` of the store for as long as it keeps the iterator and the entries.
+    pub(in crate::mvcc) unsafe fn extend_lifetime(self) -> RowRange<'static, A> {
+        // SAFETY: the two types differ only in the lifetime. The caller keeps the map.
+        unsafe { std::mem::transmute::<RowRange<'a, A>, RowRange<'static, A>>(self) }
+    }
+
+    /// The entry of a range that holds one row id, as the first step from either end.
+    /// A lookup costs less than a walk, and a rowid seek that finds the row or not makes
+    /// such a range.
+    fn take_only_row(&mut self) -> Option<RowEntry<'a, A>> {
+        self.pending.take()?;
+        let (table_id, row_id) = self.start;
+        let tree = self.map.table(MVTableId(table_id))?;
+        let value = tree.get_cloned(&row_id)?;
+        Some(RowEntry {
+            tree,
+            key: RowID::new(MVTableId(table_id), RowKey::Int(row_id)),
+            value,
+        })
+    }
+
+    /// A walk over the next table from the front, or from the back if `from_back`, that
+    /// has rows in the range. `None` if no table is left between the ends.
+    fn walk_next_table(&mut self, from_back: bool) -> Option<TableWalk<'a, A>> {
+        loop {
+            let (low, high) = self.pending?;
+            let found = if from_back {
+                // The last table of a range is usually a table that has a tree.
+                match self.map.tables.get_copied(&high) {
+                    Some(tree) => Some((high, tree)),
+                    None => self.map.tables.range_cloned(low..=high).next_back(),
+                }
+            } else {
+                self.map.tables.first_copied(low..=high)
+            };
+            let Some((table_id, tree)) = found else {
+                self.pending = None;
+                return None;
+            };
+            self.pending = if from_back {
+                (table_id > low).then(|| (low, table_id - 1))
+            } else {
+                (table_id < high).then(|| (table_id + 1, high))
+            };
+            let first_row = if table_id == self.start.0 {
+                self.start.1
+            } else {
+                i64::MIN
+            };
+            let last_row = if table_id == self.end.0 {
+                self.end.1
+            } else {
+                i64::MAX
+            };
+            if first_row > last_row {
+                continue;
+            }
+            // SAFETY: the directory keeps its trees until the map is dropped.
+            let tree = unsafe { tree.0.as_ref() };
+            return Some(TableWalk {
+                table_id: MVTableId(table_id),
+                tree,
+                rows: tree.range_cloned(first_row..=last_row),
+            });
+        }
+    }
+}
+
+impl<'a, A: ConcurrentAllocator> Iterator for RowRange<'a, A> {
+    type Item = RowEntry<'a, A>;
+
+    fn next(&mut self) -> Option<RowEntry<'a, A>> {
+        if self.start == self.end {
+            return self.take_only_row();
+        }
+        loop {
+            if let Some(walk) = &mut self.front {
+                if let Some(row) = walk.rows.next() {
+                    return Some(walk.entry(row));
+                }
+                self.front = None;
+            }
+            match self.walk_next_table(false) {
+                Some(walk) => self.front = Some(walk),
+                None => {
+                    // The back end walks the last table that is left.
+                    let walk = self.back.as_mut()?;
+                    let row = walk.rows.next()?;
+                    return Some(walk.entry(row));
+                }
+            }
+        }
+    }
+}
+
+impl<'a, A: ConcurrentAllocator> DoubleEndedIterator for RowRange<'a, A> {
+    fn next_back(&mut self) -> Option<RowEntry<'a, A>> {
+        if self.start == self.end {
+            return self.take_only_row();
+        }
+        loop {
+            if let Some(walk) = &mut self.back {
+                if let Some(row) = walk.rows.next_back() {
+                    return Some(walk.entry(row));
+                }
+                self.back = None;
+            }
+            match self.walk_next_table(true) {
+                Some(walk) => self.back = Some(walk),
+                None => {
+                    // The front end walks the first table that is left.
+                    let walk = self.front.as_mut()?;
+                    let row = walk.rows.next_back()?;
+                    return Some(walk.entry(row));
+                }
+            }
+        }
+    }
+}
+
+/// A cursor over [`TableRows`] that a caller moves forward to keys in ascending order,
+/// as a checkpoint does with the rows of its write set. A step to a key a few entries
+/// ahead takes no search of the map.
+pub(super) struct RowCursor<'a, A: ConcurrentAllocator> {
+    map: &'a TableRows<A>,
+    walk: Option<RowRange<'a, A>>,
+    current: Option<RowEntry<'a, A>>,
+}
+
+impl<'a, A: ConcurrentAllocator> RowCursor<'a, A> {
+    const NEAR_STEPS: usize = 8;
+
+    pub(super) fn new(map: &'a TableRows<A>) -> Self {
+        Self {
+            map,
+            walk: None,
+            current: None,
+        }
+    }
+
+    /// The chain of `key`. Unlike [`Self::advance_to`], finds a key that the cursor has
+    /// passed.
+    pub(super) fn seek(&mut self, key: &RowID) -> Option<&RowVersions<A>> {
+        if self.advance_to(key).is_none() {
+            // Without a walk, `advance_to` searches the map.
+            self.walk = None;
+            self.current = None;
+        }
+        self.advance_to(key)
+    }
+
+    /// The chain of `key`. Only moves forward, so it gives `None` for a key that the
+    /// cursor has passed.
+    pub(super) fn advance_to(&mut self, key: &RowID) -> Option<&RowVersions<A>> {
+        let mut steps = 0;
+        let mut near = false;
+        while let (Some(walk), Some(current)) = (self.walk.as_mut(), self.current.as_ref()) {
+            match current.key().cmp(key) {
+                std::cmp::Ordering::Equal => {
+                    near = true;
+                    break;
+                }
+                std::cmp::Ordering::Greater => return None,
+                std::cmp::Ordering::Less if steps < Self::NEAR_STEPS => {
+                    self.current = walk.next();
+                    steps += 1;
+                }
+                std::cmp::Ordering::Less => break,
+            }
+        }
+        if !near {
+            let mut walk = self
+                .map
+                .range((Bound::Included(key.clone()), Bound::Unbounded));
+            self.current = walk.next();
+            self.walk = Some(walk);
+        }
+        self.current
+            .as_ref()
+            .filter(|current| current.key() == key)
+            .map(|current| current.value())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alloc::TursoAllocator;
+
+    fn row(table: i64, row: i64) -> RowID {
+        RowID::new(MVTableId(table), RowKey::Int(row))
+    }
+
+    fn map_of(rows: &[(i64, i64)]) -> TableRows<TursoAllocator> {
+        let map = TableRows::new_in(TursoAllocator);
+        for &(table, row_id) in rows {
+            map.insert(
+                row(table, row_id),
+                Arc::new(VersionSlot::new(<super::super::RowVersionChain<
+                    TursoAllocator,
+                > as crate::alloc::TursoVecInExt<_, _>>::new_in(
+                    TursoAllocator
+                ))),
+            );
+        }
+        map
+    }
+
+    fn keys(entries: impl Iterator<Item = RowEntry<'static, TursoAllocator>>) -> Vec<(i64, i64)> {
+        entries
+            .map(|entry| (entry.key().table_id.0, row_of(entry.key())))
+            .collect()
+    }
+
+    /// Ranges over several tables give the same keys as a sorted list does, from the
+    /// front, from the back, and from both ends at once.
+    #[test]
+    fn range_matches_sorted_keys() {
+        let rows = [
+            (-5, i64::MIN),
+            (-5, 3),
+            (-5, i64::MAX),
+            (-3, -1),
+            (-3, 0),
+            (-3, 7),
+            (-2, 1),
+            (-2, 2),
+            (-1, 5),
+        ];
+        let map = Box::leak(Box::new(map_of(&rows)));
+        // Only the kind of the row key of a bound matters to a range.
+        let info =
+            Arc::new(crate::types::IndexInfo::new(std::iter::empty(), true, 0, false).unwrap());
+        let record = |table| {
+            let payload =
+                crate::types::ImmutableRecord::from_values(&[] as &[crate::types::Value], 0)
+                    .unwrap();
+            let key = super::super::SortableIndexKey::new_from_payload_in(
+                &payload,
+                info.clone(),
+                TursoAllocator,
+            )
+            .unwrap();
+            RowID::new(MVTableId(table), RowKey::Record(Arc::new(key)))
+        };
+        let probes = [
+            row(-6, 0),
+            row(-5, i64::MIN),
+            row(-5, 3),
+            row(-5, i64::MAX),
+            record(-5),
+            row(-4, 0),
+            row(-3, 0),
+            row(-3, 8),
+            record(-3),
+            row(-2, 2),
+            row(-1, 5),
+            record(-1),
+        ];
+        let sorted: Vec<RowID> = rows.iter().map(|&(t, r)| row(t, r)).collect();
+        let bounds = |probe: &RowID| {
+            [
+                Bound::Included(probe.clone()),
+                Bound::Excluded(probe.clone()),
+                Bound::Unbounded,
+            ]
+        };
+        for low in &probes {
+            for high in &probes {
+                for start in bounds(low) {
+                    for end in bounds(high) {
+                        let range = (start.clone(), end.clone());
+                        let want: Vec<(i64, i64)> = sorted
+                            .iter()
+                            .filter(|id| range.contains(*id))
+                            .map(|id| (id.table_id.0, row_of(id)))
+                            .collect();
+                        assert_eq!(keys(map.range(range.clone())), want, "{range:?}");
+                        let mut back = keys(map.range(range.clone()).rev());
+                        back.reverse();
+                        assert_eq!(back, want, "{range:?} from the back");
+                        // Both ends at once, one step from each in turn.
+                        let mut walk = map.range(range.clone());
+                        let (mut front, mut rear) = (Vec::new(), Vec::new());
+                        loop {
+                            match walk.next() {
+                                Some(entry) => front.push(entry),
+                                None => break,
+                            }
+                            match walk.next_back() {
+                                Some(entry) => rear.push(entry),
+                                None => break,
+                            }
+                        }
+                        let mut both = keys(front.into_iter());
+                        both.extend(keys(rear.into_iter().rev()));
+                        assert_eq!(both, want, "{range:?} from both ends");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn get_insert_remove() {
+        let map = map_of(&[(-2, 1), (-1, 1)]);
+        assert_eq!(map.len(), 2);
+        assert!(map.get(&row(-2, 1)).is_some());
+        assert!(map.get(&row(-3, 1)).is_none());
+        let entry = map.get(&row(-2, 1)).unwrap();
+        assert!(entry.remove());
+        assert!(entry.is_removed());
+        assert!(!entry.remove());
+        assert!(map.get(&row(-2, 1)).is_none());
+        assert!(!map.is_empty());
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+    }
+}
