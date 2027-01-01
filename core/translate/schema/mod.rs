@@ -60,39 +60,44 @@ use crate::ast::{ColumnDefinition, TableInternalId};
 use turso_ext::VTabKind;
 
 pub(super) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) -> Result<()> {
-    let expr = translate_ident_to_string_literal(expr).unwrap_or_else(|| Box::new(expr.clone()));
-    walk_expr(&expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-        match e {
-            ast::Expr::Column { .. }
-            | ast::Expr::RowId { .. }
-            | ast::Expr::Name(_)
-            | ast::Expr::Qualified(_, _)
-            | ast::Expr::DoublyQualified(_, _, _)
-            | ast::Expr::Parameter(_)
-            | ast::Expr::Raise(_, _)
-            | ast::Expr::Exists(_)
-            | ast::Expr::InSelect { .. }
-            | ast::Expr::InTable { .. }
-            | ast::Expr::Subquery(_)
-            | ast::Expr::SubqueryResult { .. }
-            | ast::Expr::Id(_) => {
-                bail_parse_error!(
-                    "default value of column [{}] is not constant",
-                    col.col_name.as_str()
-                );
+    // A copy of a deep expression recurses without a stack check, so copy only
+    // a bare name, which is one node.
+    let literal = translate_ident_to_string_literal(expr);
+    walk_expr(
+        literal.as_deref().unwrap_or(expr),
+        &mut |e: &ast::Expr| -> Result<WalkControl> {
+            match e {
+                ast::Expr::Column { .. }
+                | ast::Expr::RowId { .. }
+                | ast::Expr::Name(_)
+                | ast::Expr::Qualified(_, _)
+                | ast::Expr::DoublyQualified(_, _, _)
+                | ast::Expr::Parameter(_)
+                | ast::Expr::Raise(_, _)
+                | ast::Expr::Exists(_)
+                | ast::Expr::InSelect { .. }
+                | ast::Expr::InTable { .. }
+                | ast::Expr::Subquery(_)
+                | ast::Expr::SubqueryResult { .. }
+                | ast::Expr::Id(_) => {
+                    bail_parse_error!(
+                        "default value of column [{}] is not constant",
+                        col.col_name.as_str()
+                    );
+                }
+                ast::Expr::FunctionCall { filter_over, .. }
+                | ast::Expr::FunctionCallStar { filter_over, .. }
+                    if filter_over.filter_clause.is_some() || filter_over.over_clause.is_some() =>
+                {
+                    bail_parse_error!(
+                        "default value of column [{}] is not constant",
+                        col.col_name.as_str()
+                    );
+                }
+                _ => Ok(WalkControl::Continue),
             }
-            ast::Expr::FunctionCall { filter_over, .. }
-            | ast::Expr::FunctionCallStar { filter_over, .. }
-                if filter_over.filter_clause.is_some() || filter_over.over_clause.is_some() =>
-            {
-                bail_parse_error!(
-                    "default value of column [{}] is not constant",
-                    col.col_name.as_str()
-                );
-            }
-            _ => Ok(WalkControl::Continue),
-        }
-    })?;
+        },
+    )?;
     Ok(())
 }
 

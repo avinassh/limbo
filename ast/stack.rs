@@ -69,6 +69,102 @@ impl Drop for Guard {
     }
 }
 
+/// The stack that [with_stack_for_passes] makes sure of. The parsers accept an
+/// expression of about 100 levels. The code generator of the engine takes
+/// about 17 KiB of stack for each level in a debug build, and a statement with
+/// such an expression runs in less than 200 KiB of stack in a release build. A
+/// copy of the expression takes about 300 KiB in a release build and 520 KiB
+/// in a debug build.
+#[cfg(feature = "stacker")]
+const PASS_STACK_LEFT: usize = if cfg!(debug_assertions) {
+    4 << 20
+} else {
+    1 << 20
+};
+
+/// The size of the stack that [with_stack_for_passes] allocates: twice
+/// [PASS_STACK_LEFT]. libpg_query can use 2 MiB of it: on a new stack it keeps
+/// the limit that it computed on the stack of the thread, which is at most
+/// 2 MiB.
+#[cfg(feature = "stacker")]
+const PASS_STACK_SIZE: usize = if cfg!(debug_assertions) {
+    8 << 20
+} else {
+    4 << 20
+};
+
+/// Runs `work` with at least [PASS_STACK_LEFT] of stack, 1 MiB in a release
+/// build and 4 MiB in a debug build: on a new stack when this thread has less
+/// left. `work` has passes that recurse once for each level of a tree, some
+/// of which cannot take a [Guard], such as a copy of an expression by
+/// `Clone`. The parsers limit the height of a tree, so such a pass has enough
+/// stack, also on a thread with a small stack.
+#[cfg(feature = "stacker")]
+pub fn with_stack_for_passes<R>(work: impl FnOnce() -> R) -> R {
+    /// Puts back the value of [ON_PASS_STACK], also when `work` panics.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ON_PASS_STACK.set(self.0);
+        }
+    }
+    if has_left(PASS_STACK_LEFT) {
+        return work();
+    }
+    let _restore = Restore(ON_PASS_STACK.replace(true));
+    stacker::grow(PASS_STACK_SIZE, work)
+}
+
+// Whether this thread runs on a stack that [with_stack_for_passes] allocated.
+// libpg_query measures its stack limit from the bounds of the stack of the
+// thread, and a new stack is not in them, so a reader of stored text must know
+// it (see [on_pass_stack]). `with_stack_for_passes` sets the value and puts
+// back the old one when `work` returns, so no value goes from one statement to
+// the next. It keeps no memory.
+#[cfg(feature = "stacker")]
+// ast-grep-ignore: no-thread-local
+thread_local! {
+    static ON_PASS_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the code runs on a stack that [with_stack_for_passes] allocated. On
+/// such a stack, libpg_query keeps the stack limit that it computed on the
+/// stack of the thread.
+#[cfg(feature = "stacker")]
+pub fn on_pass_stack() -> bool {
+    ON_PASS_STACK.get()
+}
+
+/// Without the `stacker` feature, no stack is allocated.
+#[cfg(not(feature = "stacker"))]
+#[inline]
+pub fn on_pass_stack() -> bool {
+    false
+}
+
+/// Without the `stacker` feature, `work` runs on the stack of the caller.
+#[cfg(not(feature = "stacker"))]
+#[inline]
+pub fn with_stack_for_passes<R>(work: impl FnOnce() -> R) -> R {
+    work()
+}
+
+/// Whether at least `bytes` of stack are left. True when the stack cannot be
+/// measured, as a [Guard] passes then.
+#[cfg(feature = "stacker")]
+pub fn has_left(bytes: usize) -> bool {
+    stacker::remaining_stack()
+        .filter(|left| *left != 0)
+        .is_none_or(|left| left >= bytes)
+}
+
+/// Without the `stacker` feature, the stack cannot be measured.
+#[cfg(not(feature = "stacker"))]
+#[inline]
+pub fn has_left(_bytes: usize) -> bool {
+    true
+}
+
 /// The stack that a check on this thread keeps free now, or `None` when the
 /// stack cannot be measured. Code that checks the stack itself, such as the
 /// Protobuf decoder of the PostgreSQL parser, uses it to stop at the same point

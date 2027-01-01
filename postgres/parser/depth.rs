@@ -16,6 +16,13 @@ const SQL_TREE_MAX_DEPTH: u32 = 4096;
 /// [SQL_TREE_MAX_DEPTH].
 const TREE_TOO_DEEP: &str = "parse tree is nested too deeply to serialize to protobuf";
 
+/// Decodes a tree that libpg_query wrote. The decoder recurses for each nested
+/// message, and a level of an expression is several messages, so it runs with
+/// the stack of the passes after it, also on a thread with a small stack.
+pub(crate) fn decode<M: prost::Message + Default>(data: &[u8]) -> Result<M, prost::DecodeError> {
+    turso_ast::stack::with_stack_for_passes(|| M::decode_with_options(data, decode_options()))
+}
+
 /// The options of each decode of a tree that libpg_query wrote. The decoder
 /// recurses for each nested message. It stops with a depth error when less
 /// stack than the reserve of [turso_ast::stack] is left, so that the passes

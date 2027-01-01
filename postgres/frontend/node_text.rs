@@ -21,8 +21,9 @@
 //! a limit on its depth, [`MAX_DEPTH`], which both of them check. A
 //! statement that makes a deeper expression fails, and the catalog never
 //! holds a text that the reader refuses. A text with more than
-//! [`INLINE_DEPTH`] levels is written and read on a thread with a stack of
-//! [`DEEP_STACK_BYTES`], so the stack of the caller does not decide what
+//! [`INLINE_DEPTH`] levels, and each text of a caller with less than
+//! [`INLINE_STACK`] left, is written and read on the thread of
+//! [`crate::deep_stack`], so the stack of the caller does not decide what
 //! the catalog can hold.
 //!
 //! A chain of AND or of OR is the exception. The tree has one level for
@@ -55,13 +56,12 @@ pub(crate) const MAX_DEPTH: usize = 512;
 /// The most levels of a text that the writer and the reader handle on the
 /// stack of their caller. Most expressions have fewer. A debug build takes
 /// about 10 KiB of stack for a level, so this many levels take less than
-/// 1 MiB.
+/// [`INLINE_STACK`].
 const INLINE_DEPTH: usize = 64;
 
-/// The stack of the thread that writes or reads a text with more than
-/// [`INLINE_DEPTH`] levels. It is three times what [`MAX_DEPTH`] levels take
-/// in a debug build.
-const DEEP_STACK_BYTES: usize = 16 << 20;
+/// The stack that the caller must have left for the writer and the reader to
+/// run on its stack.
+const INLINE_STACK: usize = 1 << 20;
 
 /// Why a value has no text, or a text has no value.
 #[derive(Debug, PartialEq, Eq)]
@@ -98,6 +98,9 @@ impl de::Error for Error {
 
 /// The text of `value`.
 pub(crate) fn to_text<T: Serialize + Sync>(value: &T) -> Result<String, Error> {
+    if !turso_core::ast::stack::has_left(INLINE_STACK) {
+        return on_deep_stack(|| write(value, MAX_DEPTH));
+    }
     match write(value, INLINE_DEPTH) {
         Err(Error::TooDeep) => on_deep_stack(|| write(value, MAX_DEPTH)),
         written => written,
@@ -106,6 +109,9 @@ pub(crate) fn to_text<T: Serialize + Sync>(value: &T) -> Result<String, Error> {
 
 /// The value that `text`, a text of [`to_text`], holds.
 pub(crate) fn from_text<T: DeserializeOwned + Send>(text: &str) -> Result<T, Error> {
+    if !turso_core::ast::stack::has_left(INLINE_STACK) {
+        return on_deep_stack(|| read(text, MAX_DEPTH));
+    }
     match read(text, INLINE_DEPTH) {
         Err(Error::TooDeep) => on_deep_stack(|| read(text, MAX_DEPTH)),
         value => value,
@@ -247,20 +253,11 @@ fn is_list_of_terms(node: &Expr) -> bool {
         && matches!(&**end, Expr::Parenthesized(none) if none.is_empty())
 }
 
-/// Runs `work` on a thread with a stack of [`DEEP_STACK_BYTES`].
+/// Runs `work` on the thread of [`crate::deep_stack`]. [`MAX_DEPTH`] levels take
+/// about a third of its stack in a debug build.
 fn on_deep_stack<R: Send>(work: impl FnOnce() -> Result<R, Error> + Send) -> Result<R, Error> {
-    std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new()
-            .stack_size(DEEP_STACK_BYTES)
-            .spawn_scoped(scope, work);
-        match thread {
-            Ok(thread) => thread
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            // Without the thread, only a text of [`INLINE_DEPTH`] levels is safe.
-            Err(_) => Err(Error::TooDeep),
-        }
-    })
+    // Without the thread, only a text of [`INLINE_DEPTH`] levels is safe.
+    crate::deep_stack::on_deep_stack(work).unwrap_or(Err(Error::TooDeep))
 }
 
 /// The text of `value`, when it has at most `limit` levels.

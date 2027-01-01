@@ -17,6 +17,19 @@ pub fn open_database_async(
     options: &OpenOptions,
     connect_opts: ConnectOpts,
 ) -> turso_core::types::IOResultOr<Arc<Database>> {
+    // The open runs the statements of the catalog and loads the schema, as a
+    // statement does, so it gets the stack of the passes of a statement.
+    turso_core::ast::stack::with_stack_for_passes(|| {
+        open_database_async_with_stack(state, io, path, options, connect_opts)
+    })
+}
+fn open_database_async_with_stack(
+    state: &mut OpenDatabaseState,
+    io: Arc<dyn IO>,
+    path: &str,
+    options: &OpenOptions,
+    connect_opts: ConnectOpts,
+) -> turso_core::types::IOResultOr<Arc<Database>> {
     loop {
         match state.phase {
             OpenPhase::Opening => {

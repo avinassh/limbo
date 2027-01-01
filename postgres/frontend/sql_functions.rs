@@ -30,8 +30,8 @@ use turso_pg_catalog::{CatalogTable as _, PgProc, PG_CATALOG_NAMESPACE};
 use turso_pg_parser::errcodes::{
     ERRCODE_AMBIGUOUS_FUNCTION, ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
     ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_FUNCTION_DEFINITION,
-    ERRCODE_INVALID_SCHEMA_NAME, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_FUNCTION,
-    ERRCODE_UNDEFINED_PARAMETER,
+    ERRCODE_INVALID_SCHEMA_NAME, ERRCODE_STATEMENT_TOO_COMPLEX, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_UNDEFINED_FUNCTION, ERRCODE_UNDEFINED_PARAMETER,
 };
 use turso_pg_parser::translator::{
     parse_function_definition, FunctionBody, FunctionDefinition, FunctionPlannerHints,
@@ -882,15 +882,23 @@ impl Definition {
         let body = if language == crate::type_catalog::plpgsql_language_oid() {
             FunctionBody::Plpgsql
         } else {
-            FunctionBody::Sql(
+            // On the thread of [`crate::deep_stack`], so that the stack of the caller does not
+            // decide whether a body that CREATE FUNCTION accepted reads back.
+            let body = crate::deep_stack::read_on_deep_stack(|| {
                 PostgreSQLTranslator::new()
                     .translate_function_body(&source)
-                    .map_err(|error| {
-                        LimboError::Corrupt(format!(
+                    .map_err(|error| match error {
+                        // Not a damage of the stored text: keep the error of the limit.
+                        turso_pg_parser::ParseError::Sqlstate {
+                            sqlstate: ERRCODE_STATEMENT_TOO_COMPLEX,
+                            ..
+                        } => crate::error::sql_parse_error(error),
+                        error => LimboError::Corrupt(format!(
                             "the stored body of a function cannot be read: {error}"
-                        ))
-                    })?,
-            )
+                        )),
+                    })
+            })?;
+            FunctionBody::Sql(body)
         };
         Self::with_body(
             parameter_names,

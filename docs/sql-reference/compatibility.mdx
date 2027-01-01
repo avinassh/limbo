@@ -126,14 +126,21 @@ The frontend also checks the stack that is left before each level of the
 parse tree, of a query and of an expression, and fails with `54001` when
 little stack is left. The parser of libpg_query runs on the stack of the
 thread that runs the statement, and stops at a limit that it computes from
-that stack: the stack that is left less 512 kB, at most 2 MB. Thus a
-statement can fail before it gets to a limit of the table, on a thread with a
-small stack and in a debug build, which uses more stack for each level. For
-example, the parser of a debug build stops 400 nested queries in `FROM`.
+that stack: the stack that is left less 512 kB, at most 2 MB, or half of the
+stack that is left when that is less. The steps after the parser start on a
+new stack when less than 1 MiB of stack is left, 4 MiB in a debug build. Thus
+a statement can fail before it gets to a limit of the table, on a thread with
+a small stack and in a debug build, which uses more stack for each level. For
+example, the parser of a debug build stops 400 nested queries in `FROM`. A
+debug build needs more than 128 KiB of stack to run a statement, also a
+statement that does not nest.
 
 The same limits apply to the body of an SQL or PL/pgSQL function when `CREATE
 FUNCTION` parses it, and to the stored text of a table, an index, a policy, a
-domain or a function.
+domain or a function. The frontend reads stored text again on a thread of its
+own with a 16 MiB stack, or on the thread of the statement when that thread
+has enough stack. Thus a database that a thread with a big stack wrote opens
+and works on a thread with a small stack.
 
 ## PostgreSQL schema metadata
 

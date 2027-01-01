@@ -183,8 +183,19 @@ impl FunctionCatalog {
     /// The catalog of the rows read with [`schema_state_query`].
     pub(crate) fn new(rows: &[Vec<Value>]) -> turso_core::Result<Self> {
         let mut catalog = Self::default();
-        for row in rows {
-            catalog.add(function_from_row(row)?)?;
+        if rows.is_empty() {
+            return Ok(catalog);
+        }
+        // The read of the body of each SQL function runs on the thread of crate::deep_stack.
+        // One such thread for all the rows, in place of one for each row, keeps the cost of a
+        // load low.
+        let functions = crate::deep_stack::read_on_deep_stack(|| {
+            rows.iter()
+                .map(|row| function_from_row(row))
+                .collect::<turso_core::Result<Vec<_>>>()
+        })?;
+        for function in functions {
+            catalog.add(function)?;
         }
         Ok(catalog)
     }

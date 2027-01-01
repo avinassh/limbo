@@ -15,6 +15,7 @@ mod catalog_writer;
 mod classes;
 mod constraints;
 mod copy;
+mod deep_stack;
 mod depends;
 mod descriptions;
 mod environment;

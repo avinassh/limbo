@@ -140,16 +140,18 @@ pub(crate) fn policy_from_row(row: &[Value]) -> Result<(i64, PolicyDetails, RowP
     if *oid <= 0 {
         return Err(corrupt());
     }
-    let condition = |value: &Value| match value {
-        Value::Null => Some((None, None)),
-        Value::Text(text) => {
-            let (rel, expr, sql) = parse_stored_condition(text.as_str())?;
-            (rel == *table_oid).then_some((Some(expr), Some(sql)))
+    let condition = |value: &Value| -> Result<(Option<ast::Expr>, Option<String>)> {
+        match value {
+            Value::Null => Ok((None, None)),
+            Value::Text(text) => match parse_stored_condition(text.as_str())? {
+                Some((rel, expr, sql)) if rel == *table_oid => Ok((Some(expr), Some(sql))),
+                _ => Err(corrupt()),
+            },
+            _ => Err(corrupt()),
         }
-        _ => None,
     };
-    let (using_expr, using_sql) = condition(using).ok_or_else(corrupt)?;
-    let (check_expr, check_sql) = condition(check).ok_or_else(corrupt)?;
+    let (using_expr, using_sql) = condition(using)?;
+    let (check_expr, check_sql) = condition(check)?;
     let policy = RowPolicy {
         name: name.as_str().to_string(),
         permissive: *permissive == 1,
@@ -207,7 +209,7 @@ pub(crate) fn emit_create_policy(
             _ => unreachable!("a condition has its SQL text, and only a condition has one"),
         };
         let stored = stored_condition(table_oid, sql);
-        let Some((_, read_back, _)) = parse_stored_condition(&stored) else {
+        let Some((_, read_back, _)) = parse_stored_condition(&stored)? else {
             return Err(crate::error::not_supported(format!(
                 "storing the conditions of policy \"{}\"",
                 policy.name
@@ -286,7 +288,10 @@ pub(crate) fn stored_condition_text(
     stored: &str,
     mode: PrintMode,
 ) -> Option<Result<String>> {
-    let (table_oid, _, sql) = parse_stored_condition(stored)?;
+    let StoredCondition {
+        rel: table_oid,
+        sql,
+    } = serde_json::from_str(stored).ok()?;
     let schema = conn.current_schema();
     let table = crate::classes::class_catalog(&schema)
         .and_then(|classes| classes.get_by_oid(table_oid))
@@ -313,11 +318,10 @@ pub(crate) fn condition_text(
     sql: &str,
     mode: PrintMode,
 ) -> Result<String> {
-    let Ok(expr) = turso_pg_parser::translator::PostgreSQLTranslator::new()
+    // The text read back when the policy was created, so only the stack can refuse it.
+    let expr = turso_pg_parser::translator::PostgreSQLTranslator::new()
         .translate_function_body(&format!("SELECT {sql}"))
-    else {
-        unreachable!("the stored text of a condition reads back: {sql}");
-    };
+        .map_err(crate::error::sql_parse_error)?;
     crate::ruleutils::print_stored_expression(
         conn,
         namespace,
@@ -367,15 +371,21 @@ fn stored_condition(table_oid: i64, sql: &str) -> String {
     .expect("a condition serializes")
 }
 
-/// Reads back what [`stored_condition`] wrote: the oid of the table, the
 /// Reads what [`stored_condition`] wrote: table oid, untyped condition and its SQL.
-/// None when it is not valid.
-fn parse_stored_condition(text: &str) -> Option<(i64, ast::Expr, String)> {
-    let stored: StoredCondition = serde_json::from_str(text).ok()?;
-    let expr = turso_pg_parser::translator::PostgreSQLTranslator::new()
-        .translate_policy_condition(&stored.sql)
-        .ok()?;
-    Some((stored.rel, expr, stored.sql))
+/// None when `text` is not a stored condition. Fails with the error of the translator
+/// when the condition does not translate. The translator runs on the thread of
+/// [`crate::deep_stack`], so the stack of the caller does not decide whether a
+/// stored condition reads back.
+fn parse_stored_condition(text: &str) -> Result<Option<(i64, ast::Expr, String)>> {
+    let Ok(stored) = serde_json::from_str::<StoredCondition>(text) else {
+        return Ok(None);
+    };
+    let expr = crate::deep_stack::read_on_deep_stack(|| {
+        turso_pg_parser::translator::PostgreSQLTranslator::new()
+            .translate_policy_condition(&stored.sql)
+            .map_err(crate::error::sql_parse_error)
+    })?;
+    Ok(Some((stored.rel, expr, stored.sql)))
 }
 
 /// `pg_policy.polcmd`.
@@ -423,7 +433,7 @@ mod tests {
         let sql = "x + 1 > 2 AND owner = CURRENT_USER AND x::text <> '{\"sql\":1}' AND GREATEST(x, 0) IN (1, 2)";
         let roles = [RoleId::SUPERUSER, RoleId::from_stored(3)];
         let stored = stored_condition(16384, sql);
-        let (_, expr, _) = parse_stored_condition(&stored).unwrap();
+        let (_, expr, _) = parse_stored_condition(&stored).unwrap().unwrap();
 
         let (table_oid, details, policy) =
             policy_from_row(&row(&stored_roles(&roles), Value::build_text(stored))).unwrap();
@@ -465,13 +475,24 @@ mod tests {
                 "{0}",
                 Value::build_text(r#"{"rel":16384,"expr":"1","sql":"1"}"#),
             ),
-            row("{0}", condition("1 +")),
-            row("{0}", condition("1 FROM t")),
-            row("{0}", condition("1; DELETE FROM t")),
         ] {
             assert!(
                 matches!(policy_from_row(&invalid), Err(LimboError::Corrupt(_))),
                 "{invalid:?}"
+            );
+        }
+        // A condition that does not translate gives the error of the translator, such as
+        // 54001 for a condition deeper than the limits.
+        for (sql, sqlstate) in [
+            ("1 +", "42601"),
+            ("1 FROM t", "0A000"),
+            ("1; DELETE FROM t", "0A000"),
+        ] {
+            let error = policy_from_row(&row("{0}", condition(sql))).unwrap_err();
+            assert_eq!(
+                crate::ErrorReport::from(&error).sqlstate,
+                sqlstate,
+                "{sql}: {error:?}"
             );
         }
         assert!(policy_from_row(&row("{0}", condition("1"))).is_ok());

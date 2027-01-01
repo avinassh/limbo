@@ -54,13 +54,15 @@ The PostgreSQL version is the version in `postgres/version`. A test in
 - The copy uses a fork of Prost 0.13.5, from the git repository
   avinassh/prost (see `postgres/parser/Cargo.toml`), in place of Prost 0.13.5
   of crates.io. The fork lets a decode call give its own recursion limit and
-  check the stack that is left. `query.rs` (in `parse_inner`,
-  `parse_plpgsql_protobuf` and `scan`) and `summary.rs` (in `summary`) call
-  `decode_with_options` with `crate::depth::decode_options()` in place of
-  `decode`. A deep parse tree then fails with a depth error, and does not
-  overflow the stack. The messages and the wire format do not change, so
-  `protobuf.rs` is the same. crates.io does not accept a crate with a git
-  dependency, so `turso_pg_parser` cannot be published while it uses the fork.
+  check the stack that is left. `query.rs` (in `parse_inner` and
+  `parse_plpgsql_protobuf`) calls `crate::depth::decode` in place of `decode`,
+  which decodes with `crate::depth::decode_options()` on the stack of the passes
+  after the parser. `query.rs` (in `scan`) and `summary.rs` (in `summary`) call
+  `decode_with_options` with `crate::depth::decode_options()`. A deep parse tree
+  then fails with a depth error, and does not overflow the stack. The messages
+  and the wire format do not change, so `protobuf.rs` is the same. crates.io
+  does not accept a crate with a git dependency, so `turso_pg_parser` cannot be
+  published while it uses the fork.
 - `build.rs` is in `postgres/parser`, the directory of the crate, and rustfmt
   formats it. It finds libpg_query in `pg_query/libpg_query`, and it has no
   lines for the `clippy` feature of pg_query.
@@ -76,6 +78,17 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   have the same value, and a test there fails if the change is lost. The
   PL/pgSQL encoder and the decoder of the deparser keep the limit of 10,000.
   Keep this change when copying `src/` again.
+- `libpg_query/src/pg_query.c`: `set_max_stack_depth` uses half of the stack
+  that is left as the limit when less than 612 kB is left. libpg_query keeps
+  the default limit of 100 kB then, which can be more than the stack has, so a
+  deep statement on a thread with a small stack overflowed the stack in C. Keep
+  this change when copying `src/` again.
+- `libpg_query/src/pg_query_readfuncs_protobuf.c`: `pg_query_protobuf_to_nodes`
+  calls `upb_Decode` itself, in place of `pg_query_ParseResult_parse_ex`, to
+  keep the status. When the depth limit or the stack check stops the decode, it
+  gives the error of `check_stack_depth()`, "stack depth limit exceeded"
+  (SQLSTATE 54001), in place of "could not parse protobuf". Keep this change
+  when copying `src/` again.
 - `libpg_query/Makefile`: PostgreSQL 18.7 instead of 18.6, and the patch list
   below.
 - The patches of libpg_query that are not applied:

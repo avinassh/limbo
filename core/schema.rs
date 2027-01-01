@@ -3006,6 +3006,29 @@ impl Schema {
         mvcc_enabled: bool,
         bind: Option<StoredBindFailure>,
     ) -> Result<()> {
+        // An index or a view walks its stored expressions as deep as the statement
+        // that stored them did. The database can open on a thread with a smaller stack.
+        crate::ast::stack::with_stack_for_passes(|| {
+            self.populate_views_then_indices_with_stack(
+                dialect,
+                syms,
+                unbuilt,
+                read_index_sql,
+                mvcc_enabled,
+                bind,
+            )
+        })
+    }
+
+    fn populate_views_then_indices_with_stack(
+        &mut self,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
+        syms: &SymbolTable,
+        unbuilt: UnbuiltViewsAndIndexes,
+        read_index_sql: &dyn Fn(&str) -> Result<Option<Cmd>>,
+        mvcc_enabled: bool,
+        bind: Option<StoredBindFailure>,
+    ) -> Result<()> {
         let UnbuiltViewsAndIndexes {
             from_sql_indexes,
             automatic_indices,
@@ -3153,6 +3176,21 @@ impl Schema {
     /// When `only` names a table, the pass looks only at that table and its
     /// indexes, so one ALTER TABLE does not walk the whole schema.
     fn bind_schema_expressions(
+        &mut self,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
+        syms: &SymbolTable,
+        only: Option<(NamespaceId, &str)>,
+        failure: StoredBindFailure,
+    ) -> Result<()> {
+        // The statement that stored an expression bound it on the stack that a
+        // statement gets. The pass binds it again when the database opens and when a
+        // statement changes the schema, and the thread can have a smaller stack then.
+        crate::ast::stack::with_stack_for_passes(|| {
+            self.bind_schema_expressions_with_stack(dialect, syms, only, failure)
+        })
+    }
+
+    fn bind_schema_expressions_with_stack(
         &mut self,
         dialect: &Arc<dyn crate::dialect::Dialect>,
         syms: &SymbolTable,

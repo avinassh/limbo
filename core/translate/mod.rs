@@ -95,6 +95,28 @@ pub fn translate(
     input: &str,
     origin: crate::statement::StatementOrigin,
 ) -> Result<Program> {
+    // Some passes below recurse over the statement without a stack check, such as the
+    // copies of its expressions by `Clone`. Give them enough stack, also on a thread with a
+    // small stack, so that a deep statement fails with an error and does not overflow.
+    crate::ast::stack::with_stack_for_passes(move || {
+        translate_with_stack(
+            schema, stmt, pager, connection, syms, query_mode, input, origin,
+        )
+    })
+}
+
+/// [translate], with enough stack for the passes that have no stack check.
+#[expect(clippy::too_many_arguments)]
+fn translate_with_stack(
+    schema: &Schema,
+    stmt: ast::Stmt,
+    pager: Arc<Pager>,
+    connection: Arc<Connection>,
+    syms: &SymbolTable,
+    query_mode: QueryMode,
+    input: &str,
+    origin: crate::statement::StatementOrigin,
+) -> Result<Program> {
     tracing::trace!("querying {}", input);
     let change_cnt_on = matches!(
         stmt,

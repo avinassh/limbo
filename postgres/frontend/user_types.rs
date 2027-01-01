@@ -1489,7 +1489,9 @@ struct StoredDomainDefault {
 
 impl StoredDomainDefault {
     fn expr(&self) -> turso_core::Result<ast::Expr> {
-        turso_pg_parser::type_stmt::domain_default(&self.domaindefault).map_err(sql_parse_error)
+        crate::deep_stack::read_stored_text(|| {
+            turso_pg_parser::type_stmt::domain_default(&self.domaindefault).map_err(sql_parse_error)
+        })
     }
 
     /// The column that has this DEFAULT for PostgreSQL's cookDefault: it has the name of the
@@ -1662,7 +1664,9 @@ pub(crate) fn domain_check_expr(
     domain: &StoredType,
 ) -> turso_core::Result<turso_core::ast::Expr> {
     use turso_core::ast;
-    let mut expr = turso_pg_parser::type_stmt::domain_check(condition).map_err(sql_parse_error)?;
+    let mut expr = crate::deep_stack::read_stored_text(|| {
+        turso_pg_parser::type_stmt::domain_check(condition).map_err(sql_parse_error)
+    })?;
     let value = ast::Typed::CoerceToDomainValue {
         ty: ast::DialectType {
             id: ast::TypeId(domain.typbasetype),

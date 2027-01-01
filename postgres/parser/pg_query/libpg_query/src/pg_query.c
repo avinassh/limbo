@@ -247,11 +247,13 @@ static void set_max_stack_depth(void)
 	new_limit = (usable_stack_depth - STACK_DEPTH_SLOP) / 1024;
 
 	/*
-	 * In case the new limit would put us below 100 kB, ignore it, since that
-	 * is our required minimum and the default of the setting.
+	 * Turso: with less room than the slop and 100 kB, the default limit of
+	 * 100 kB can be more than the room, and a deep tree overflows the stack
+	 * before the check stops it. Use half of the room then: the other half is
+	 * for error handling and for the code between two checks.
 	 */
 	if (new_limit <= 100)
-		return;
+		new_limit = usable_stack_depth / 2 / 1024;
 
 	/* Clamp at 2MB, like Postgres auto-detection logic. */
 	if (new_limit > 2048)

@@ -127,7 +127,10 @@ fn open_with_io(
     let is_empty =
         turso_core::is_memory_like(path) || io.open_file(path, flags, true)?.size()? == 0;
     if !is_empty {
-        refuse_a_file_with_tables_in_no_schema(&io, path, flags, opts)?;
+        // This open loads the schema, as `open_database_async` does.
+        turso_core::ast::stack::with_stack_for_passes(|| {
+            refuse_a_file_with_tables_in_no_schema(&io, path, flags, opts)
+        })?;
     }
     let file = io.open_file(path, flags, true)?;
     let db_file = Arc::new(turso_core::storage::database::DatabaseFile::new(file));
@@ -571,6 +574,22 @@ fn translate_statement<'a>(
 /// [`translate_statement`] after the parse of `sql`.
 #[inline(never)]
 fn translate_parsed<'a>(
+    pg_conn: &Arc<PgConnectionInner>,
+    sql: &'a str,
+    parse_result: turso_pg_parser::ParseResult,
+    parameter_types: &[ast::Type],
+) -> Result<Translation<'a>> {
+    // Some passes of the translation recurse over the statement without a stack check,
+    // such as the copies of its expressions by `Clone`. Give them enough stack, also on a
+    // thread with a small stack. The parse of `sql` ran before on the stack of this thread,
+    // because libpg_query reads the limit of its stack from the bounds of the thread's stack.
+    turso_core::ast::stack::with_stack_for_passes(|| {
+        translate_parsed_with_stack(pg_conn, sql, parse_result, parameter_types)
+    })
+}
+
+/// [`translate_parsed`], with enough stack for the passes that have no stack check.
+fn translate_parsed_with_stack<'a>(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &'a str,
     mut parse_result: turso_pg_parser::ParseResult,
@@ -1469,7 +1488,11 @@ impl DeferredExecution {
         if self.interrupted {
             return Err(LimboError::Interrupt);
         }
-        self.work = self.operation.start(conn, &mut self.active)?;
+        // The frontend checks a statement such as CREATE FUNCTION here, outside
+        // `translate_parsed`, and walks its expressions as deep as translation does.
+        let (operation, active) = (&self.operation, &mut self.active);
+        self.work =
+            turso_core::ast::stack::with_stack_for_passes(|| operation.start(conn, active))?;
         self.phase = match &self.work {
             None => DeferredPhase::Done,
             Some(_) if self.active.is_some() => DeferredPhase::Inspect,
@@ -1885,19 +1908,23 @@ impl CommandSequence {
         sql: &str,
     ) -> Result<crate::Statement> {
         let conn = &pg_conn.conn;
-        Ok(match &self.current().command {
-            DeferredCommand::Translated(cmd, _) => {
-                crate::Statement::new(conn.prepare_translated_cmd(cmd.clone(), sql)?)
-            }
-            DeferredCommand::Ast(stmt) => {
-                crate::Statement::new(conn.prepare_ast_stmt(stmt.clone())?)
-            }
-            DeferredCommand::Postgres(_) => {
-                prepare_statement_inner(pg_conn, sql, &[])?.without_tx_tracking()
-            }
-            DeferredCommand::Engine(_) => {
-                crate::Statement::new(conn.prepare_engine_schema_statement(sql)?)
-            }
+        // The copy of a command is as deep as the statement that made it, and the
+        // copy runs before `translate` gets a new stack.
+        turso_core::ast::stack::with_stack_for_passes(|| {
+            Ok(match &self.current().command {
+                DeferredCommand::Translated(cmd, _) => {
+                    crate::Statement::new(conn.prepare_translated_cmd(cmd.clone(), sql)?)
+                }
+                DeferredCommand::Ast(stmt) => {
+                    crate::Statement::new(conn.prepare_ast_stmt(stmt.clone())?)
+                }
+                DeferredCommand::Postgres(_) => {
+                    prepare_statement_inner(pg_conn, sql, &[])?.without_tx_tracking()
+                }
+                DeferredCommand::Engine(_) => {
+                    crate::Statement::new(conn.prepare_engine_schema_statement(sql)?)
+                }
+            })
         })
     }
 

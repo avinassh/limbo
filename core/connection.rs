@@ -3520,10 +3520,13 @@ impl Connection {
     pub fn with_schema_mut<T>(&self, f: impl FnOnce(&mut Schema) -> T) -> Result<T> {
         let mut schema_ref = self.schema.write();
         let schema = Schema::try_make_mut(&mut schema_ref)?;
-        Ok(f(schema))
+        Ok(crate::ast::stack::with_stack_for_passes(|| f(schema)))
     }
 
-    /// Mutate the schema for a specific database (main or attached).
+    /// Mutate the schema for a specific database (main or attached). A change can copy
+    /// a table with its stored expressions (`Arc::make_mut`), which are as deep as the
+    /// statement that stored them, so `f` runs with the stack of the passes of a
+    /// statement.
     pub(crate) fn with_database_schema_mut<T>(
         &self,
         database_id: usize,
@@ -3541,7 +3544,7 @@ impl Connection {
                     .expect("temp database should be initialized before schema mutation");
                 let mut schema_guard = temp_db.db.schema.lock();
                 let schema = Schema::try_make_mut(&mut schema_guard)?;
-                let result = f(schema);
+                let result = crate::ast::stack::with_stack_for_passes(|| f(schema));
                 self.bump_prepare_context_generation();
                 Ok(result)
             }
@@ -3561,7 +3564,7 @@ impl Connection {
                     schema
                 });
                 let schema = Schema::try_make_mut(schema_arc)?;
-                let result = f(schema);
+                let result = crate::ast::stack::with_stack_for_passes(|| f(schema));
                 self.bump_prepare_context_generation();
                 Ok(result)
             }

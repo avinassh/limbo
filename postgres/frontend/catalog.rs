@@ -458,7 +458,8 @@ impl Dialect for PostgresDialect {
 
 impl turso_core::dialect::StoredSql for PostgresDialect {
     fn parse_table_sql(&self, schema: &Schema, sql: &str, root_page: i64) -> Result<BTreeTable> {
-        self.read_stored_table(crate::schema_state::schema_state(schema), sql, root_page)
+        let state = crate::schema_state::schema_state(schema);
+        crate::deep_stack::read_stored_text(|| self.read_stored_table(state, sql, root_page))
     }
 
     fn parse_table_sql_ast(&self, sql: &str) -> Result<turso_core::ast::Stmt> {
@@ -468,11 +469,13 @@ impl turso_core::dialect::StoredSql for PostgresDialect {
             return turso_core::dialect::parse_table_sql_ast(self, sql);
         };
 
-        let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
-        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
-        let stmt = translator
-            .translate(parse_result)
-            .map_err(sql_parse_error)?;
+        let stmt = crate::deep_stack::read_stored_text(|| {
+            let parse_result =
+                turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
+            turso_pg_parser::translator::PostgreSQLTranslator::new()
+                .translate(parse_result)
+                .map_err(sql_parse_error)
+        })?;
         match stmt {
             stmt @ turso_core::ast::Stmt::CreateTable { .. } => Ok(stmt),
             _ => Err(sqlstate_error(
@@ -629,11 +632,13 @@ impl turso_core::dialect::StoredSql for PostgresDialect {
         // FIXME(pg-catalog): PostgreSQL stores the analyzed index expressions with oids.
         // Here each load binds the text again, so a better-matching function created later
         // could change it. CREATE FUNCTION refuses such overloads, so this cannot happen yet.
-        let parsed = turso_pg_parser::parse_stored_index(stored).map_err(sql_parse_error)?;
-        turso_pg_parser::translator::PostgreSQLTranslator::new()
-            .translate(parsed)
-            .map(|stmt| Some(ast::Cmd::Stmt(stmt)))
-            .map_err(sql_parse_error)
+        crate::deep_stack::read_stored_text(|| {
+            let parsed = turso_pg_parser::parse_stored_index(stored).map_err(sql_parse_error)?;
+            turso_pg_parser::translator::PostgreSQLTranslator::new()
+                .translate(parsed)
+                .map(|stmt| Some(ast::Cmd::Stmt(stmt)))
+                .map_err(sql_parse_error)
+        })
     }
 
     fn rewrite_stored_index_sql(
@@ -673,6 +678,8 @@ impl PostgresDialect {
     /// Builds the table from its stored CREATE TABLE text `sql`, with the types of `state`.
     /// Without `state`, only the built-in types are known: a load builds the state tables
     /// ([`turso_core::Catalog::state_tables`]) before the state, and they use no other types.
+    /// [`turso_core::dialect::StoredSql::parse_table_sql`] calls it on the thread of
+    /// [`crate::deep_stack`].
     fn read_stored_table(
         &self,
         state: Option<&crate::schema_state::SchemaState>,

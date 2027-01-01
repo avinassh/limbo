@@ -506,8 +506,17 @@ impl ClassCatalog {
     /// Gives the tables their policies from `rows`, the rows that
     /// [`policies::schema_state_query`] read.
     pub(crate) fn set_policies(&mut self, rows: &[Vec<Value>]) -> turso_core::Result<()> {
-        for row in rows {
-            let (table_oid, details, policy) = policies::policy_from_row(row)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        // The read of each condition runs on the thread of crate::deep_stack. One such thread
+        // for all the rows, in place of one for each row, keeps the cost of a load low.
+        let policies = crate::deep_stack::read_on_deep_stack(|| {
+            rows.iter()
+                .map(|row| policies::policy_from_row(row))
+                .collect::<turso_core::Result<Vec<_>>>()
+        })?;
+        for (table_oid, details, policy) in policies {
             let table = self.by_oid.get_mut(&table_oid).ok_or_else(|| {
                 LimboError::Corrupt(format!(
                     "policy \"{}\" is on the relation {table_oid}, which has no class row",

@@ -199,6 +199,7 @@ List * pg_query_protobuf_to_nodes(PgQueryProtobuf protobuf)
 {
 	upb_Arena  *arena = upb_Arena_New();
 	pg_query_ParseResult *result;
+	upb_DecodeStatus status;
 	List	   *list = NULL;
 	size_t		n_stmts = 0;
 	const pg_query_RawStmt *const *stmts;
@@ -210,13 +211,28 @@ List * pg_query_protobuf_to_nodes(PgQueryProtobuf protobuf)
 	 * Decoding also fails once the stack depth limit is reached (see
 	 * vendor/upb/patches/0003-stack-depth-check.patch).
 	 */
-	result = pg_query_ParseResult_parse_ex(protobuf.data, protobuf.len, NULL,
-										   upb_DecodeOptions_MaxDepth(PG_QUERY_PROTOBUF_MAX_DEPTH),
-										   arena);
-
+	/*
+	 * Turso: this is pg_query_ParseResult_parse_ex, which returns NULL for each
+	 * failure, with the status kept. upb gives kUpb_DecodeStatus_MaxDepthExceeded
+	 * when the depth limit or the stack check stops it, so give the error of
+	 * check_stack_depth() for it.
+	 */
+	result = pg_query_ParseResult_new(arena);
 	if (result == NULL)
+		status = kUpb_DecodeStatus_OutOfMemory;
+	else
+		status = upb_Decode(protobuf.data, protobuf.len, UPB_UPCAST(result),
+							&pg_0query__ParseResult_msg_init, NULL,
+							upb_DecodeOptions_MaxDepth(PG_QUERY_PROTOBUF_MAX_DEPTH),
+							arena);
+
+	if (status != kUpb_DecodeStatus_Ok)
 	{
 		upb_Arena_Free(arena);
+		if (status == kUpb_DecodeStatus_MaxDepthExceeded)
+			ereport(ERROR,
+					(errcode(ERRCODE_STATEMENT_TOO_COMPLEX),
+					 errmsg("stack depth limit exceeded")));
 		elog(ERROR, "could not parse protobuf");
 	}
 

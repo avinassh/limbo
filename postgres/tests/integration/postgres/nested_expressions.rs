@@ -114,6 +114,181 @@ fn nested_between_past_the_budget_is_an_error() {
     });
 }
 
+/// The passes after the parser walk an expression with recursion, and some
+/// copy it. They run on a new stack when little stack is left, so a thread
+/// with a small stack gives a result or the depth error, and does not stop
+/// the process. The stored expressions have from 15 to 100 terms, as a chain
+/// and nested in parentheses: the stack checks refuse a deep expression early,
+/// and a pass that has no stack check can still use all of the stack with
+/// fewer terms. After a depth error, the test skips the statements that use
+/// the object that the failed statement did not make.
+///
+/// Without the new stacks, this test aborts in a debug build. A release build
+/// of the tests unwinds on a panic, and the server aborts, so their frames
+/// differ: in a release build, only the server aborts without the new stacks.
+#[test]
+fn stored_expressions_on_a_small_stack_give_a_result_or_a_depth_error() {
+    let sum = |terms: usize, term: &str| vec![term; terms].join(" + ");
+    // `1 + (1 + (...))`: each term in parentheses is a level more than a
+    // term of a chain, so the tree is deeper for the same number of terms.
+    let nested = |terms: usize, term: &str| {
+        format!(
+            "{}{term}{}",
+            format!("{term} + (").repeat(terms - 1),
+            ")".repeat(terms - 1)
+        )
+    };
+    let mut shapes = Vec::new();
+    for n in [15, 20, 25, 30, 40, 45, 48, 51, 100] {
+        shapes.push((sum(n, "1"), sum(n, "x")));
+    }
+    for n in [15, 20, 25, 30, 40, 45, 48, 51] {
+        shapes.push((nested(n, "1"), nested(n, "x")));
+    }
+    let mut groups = Vec::new();
+    for (k, (constant, column)) in shapes.iter().enumerate() {
+        groups.push(vec![
+            format!("CREATE TABLE d{k} (x int DEFAULT {constant}, z int)"),
+            format!("INSERT INTO d{k} (z) VALUES (1)"),
+            format!("ALTER TABLE d{k} RENAME COLUMN x TO y"),
+            format!("ALTER TABLE d{k} RENAME TO e{k}"),
+        ]);
+        groups.push(vec![
+            format!("CREATE TABLE g{k} (x int)"),
+            format!("CREATE INDEX i{k} ON g{k} (({column}))"),
+            format!("INSERT INTO g{k} VALUES (1)"),
+        ]);
+        groups.push(vec![
+            format!("CREATE DOMAIN n{k} AS int DEFAULT {constant}"),
+            format!("CREATE TABLE v{k} (x n{k})"),
+            format!("INSERT INTO v{k} DEFAULT VALUES"),
+        ]);
+    }
+    // The body of a function in place of its call can be at most 48 levels deep.
+    for n in [15, 20, 25, 30, 40, 45, 48] {
+        groups.push(vec![
+            format!(
+                "CREATE FUNCTION f{n}() RETURNS int LANGUAGE sql AS 'SELECT {}'",
+                sum(n, "1")
+            ),
+            format!("SELECT f{n}()"),
+        ]);
+    }
+    groups.push(vec![
+        format!("CREATE TABLE c (x int CHECK (x + {} > 0))", sum(97, "1")),
+        "INSERT INTO c VALUES (1)".to_string(),
+    ]);
+    groups.push(vec![
+        format!(
+            "CREATE TABLE s (x int, y int GENERATED ALWAYS AS ({}) STORED)",
+            sum(100, "x")
+        ),
+        "INSERT INTO s (x) VALUES (1)".to_string(),
+        format!("CREATE POLICY p ON s USING (x = {})", scalar(64)),
+    ]);
+    groups.push(vec![
+        format!(
+            "CREATE DOMAIN m AS int CHECK (VALUE + {} > 0)",
+            sum(97, "1")
+        ),
+        "CREATE TABLE w (x m)".to_string(),
+        "INSERT INTO w VALUES (1)".to_string(),
+    ]);
+    // A debug build needs more than 128 KiB of stack for each statement, and
+    // its frames differ more between platforms, so it starts at 192 KiB.
+    let stacks: &[usize] = if cfg!(debug_assertions) {
+        &[192, 256, 384, 512, 640, 896]
+    } else {
+        &[128, 160, 192, 256, 384, 512, 640]
+    };
+    for &kib in stacks {
+        let groups = groups.clone();
+        // The server opens the database on the thread of the connection, with its options.
+        on_thread(kib << 10, move || {
+            let (_io, db) = turso_pg::open_database(
+                ":memory:",
+                None,
+                Default::default(),
+                turso_pg::tursopg_database_opts(),
+            )
+            .unwrap();
+            let conn = turso_pg::Connection::connect(&db).unwrap();
+            for group in groups {
+                for sql in group {
+                    if let Err(err) = conn.execute(&sql) {
+                        assert_eq!(err.sqlstate, "54001", "{kib} KiB, {}: {err}", &sql[..24]);
+                        break;
+                    }
+                }
+            }
+            conn.execute("SELECT 42::bigint").unwrap();
+        });
+    }
+}
+
+/// A database that a thread with a big stack wrote opens on a thread with a
+/// small stack: the stored text of each object is read again on a thread of
+/// its own, and the passes after the parser get a new stack. Each object
+/// loads and works as before.
+#[test]
+fn stored_objects_load_on_a_thread_with_a_small_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deep.db").to_str().unwrap().to_string();
+    let sum = |terms: usize, term: &str| vec![term; terms].join(" + ");
+    let statements = vec![
+        format!(
+            "CREATE TABLE c (x int DEFAULT {}, y int CHECK (y + {} > 0), \
+             z int GENERATED ALWAYS AS (x + {}) STORED)",
+            sum(100, "1"),
+            sum(97, "1"),
+            sum(99, "1")
+        ),
+        format!("CREATE INDEX i ON c (({}))", sum(100, "y")),
+        format!(
+            "CREATE DOMAIN n AS int DEFAULT {} CHECK (VALUE + {} > 0)",
+            sum(100, "1"),
+            sum(97, "1")
+        ),
+        "CREATE TABLE v (x n)".to_string(),
+        format!(
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT {}'",
+            sum(48, "1")
+        ),
+        "CREATE TABLE t (x bigint)".to_string(),
+        "INSERT INTO t VALUES (1), (2)".to_string(),
+        format!("CREATE POLICY p ON t USING (x = {})", scalar(64)),
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY".to_string(),
+        "CREATE ROLE r".to_string(),
+        "GRANT SELECT ON t TO r".to_string(),
+    ];
+    let create = path.clone();
+    on_thread(ROOMY_STACK, move || {
+        let (_io, db) =
+            turso_pg::open_database(&create, None, Default::default(), Default::default()).unwrap();
+        let conn = turso_pg::Connection::connect(&db).unwrap();
+        for sql in statements {
+            conn.execute(&sql)
+                .unwrap_or_else(|err| panic!("{}: {err}", &sql[..24]));
+        }
+        conn.close().unwrap();
+    });
+    on_thread(256 << 10, move || {
+        let (_io, db) =
+            turso_pg::open_database(&path, None, Default::default(), Default::default()).unwrap();
+        let conn = turso_pg::Connection::connect(&db).unwrap();
+        conn.execute("INSERT INTO c (y) VALUES (1)").unwrap();
+        assert_eq!(value(&conn, "SELECT x || ',' || z FROM c"), "100,199");
+        let err = conn.execute("INSERT INTO c (y) VALUES (-200)").unwrap_err();
+        assert_eq!(err.sqlstate, "23514", "{err}");
+        conn.execute("INSERT INTO v DEFAULT VALUES").unwrap();
+        assert_eq!(value(&conn, "SELECT x FROM v"), "100");
+        assert_eq!(value(&conn, "SELECT f()"), "48");
+        conn.execute("SET ROLE r").unwrap();
+        assert_eq!(value(&conn, "SELECT count(*) FROM t"), "1");
+        conn.close().unwrap();
+    });
+}
+
 /// Issue 10268: tursopg refused more than about 16 nested scalar subqueries,/// Issue 10268: tursopg refused more than about 16 nested scalar subqueries,
 /// because the decoder of the parse tree stopped at 100 messages. A depth up
 /// to the limit of the expression height runs.
