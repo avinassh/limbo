@@ -15,6 +15,13 @@ use std::{num::NonZeroU32, sync::Arc};
 use crate::keyword::is_quotable_keyword;
 use strum_macros::{EnumIter, EnumString};
 
+/// Maximum expression depth, the equivalent of SQLite's `SQLITE_MAX_EXPR_DEPTH`
+/// (default 1000). Turso keeps it lower because its recursive passes over an
+/// expression use larger stack frames for each level: a tree with 1000 levels
+/// can overflow an 8 MiB thread stack in a debug build. The SQLite parser and
+/// the PostgreSQL translator both use this limit.
+pub const MAX_EXPR_DEPTH: usize = 100;
+
 /// Maximum nesting depth of queries: subqueries in a FROM clause or in an
 /// expression, CTE bodies, and parenthesized FROM terms. SQLite has no such
 /// limit. The parser, the planner and the code generator recurse one time for
