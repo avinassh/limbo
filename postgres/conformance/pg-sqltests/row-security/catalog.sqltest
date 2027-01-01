@@ -78,6 +78,31 @@ expect {
     p10|((CURRENT_USER = 'x'::name) AND (id = '2147483648'::bigint) AND (CURRENT_ROLE = owner))|
 }
 
+# PostgreSQL keeps a list of AND or of OR as one BoolExpr, also a long one. A
+# list in parentheses in a list of the same operator is an argument of its own.
+test pg-policy-prints-long-lists-of-and-and-of-or-as-postgres-does {
+    CREATE TABLE pp_docs_20 (id INT, n BIGINT, f BOOLEAN);
+    CREATE POLICY p1 ON pp_docs_20
+        USING (id > 1 AND id > 2 AND id > 3 AND id > 4 AND id > 5 AND f);
+    CREATE POLICY p2 ON pp_docs_20
+        USING (id > 1 AND (n > 2 AND n > 3) AND id > 4 AND (n > 5 AND (n > 6 AND f)));
+    CREATE POLICY p3 ON pp_docs_20
+        USING (id = 1 OR id = 2 OR (id = 3 OR id = 4) OR id BETWEEN 5 AND 6 OR n = 7 OR f);
+    CREATE POLICY p4 ON pp_docs_20
+        USING ((id = 1 OR id = 2) AND (id = 3 OR id = 4 OR id = 5 OR f)
+               AND NOT (n = 1 AND n = 2 AND n = 3 AND f));
+    SELECT polname, pg_get_expr(polqual, polrelid), pg_get_expr(polqual, polrelid, true)
+    FROM pg_policy
+    WHERE polrelid = (SELECT oid FROM pg_class WHERE relname = 'pp_docs_20')
+    ORDER BY polname;
+}
+expect {
+    p1|((id > 1) AND (id > 2) AND (id > 3) AND (id > 4) AND (id > 5) AND f)|id > 1 AND id > 2 AND id > 3 AND id > 4 AND id > 5 AND f
+    p2|((id > 1) AND ((n > 2) AND (n > 3)) AND (id > 4) AND ((n > 5) AND ((n > 6) AND f)))|id > 1 AND n > 2 AND n > 3 AND id > 4 AND n > 5 AND n > 6 AND f
+    p3|((id = 1) OR (id = 2) OR ((id = 3) OR (id = 4)) OR ((id >= 5) AND (id <= 6)) OR (n = 7) OR f)|id = 1 OR id = 2 OR id = 3 OR id = 4 OR id >= 5 AND id <= 6 OR n = 7 OR f
+    p4|(((id = 1) OR (id = 2)) AND ((id = 3) OR (id = 4) OR (id = 5) OR f) AND (NOT ((n = 1) AND (n = 2) AND (n = 3) AND f)))|(id = 1 OR id = 2) AND (id = 3 OR id = 4 OR id = 5 OR f) AND NOT (n = 1 AND n = 2 AND n = 3 AND f)
+}
+
 # PostgreSQL casts the narrower of two number types to the wider one, the
 # elements of an IN list to the widest type of the list, and a varchar
 # argument of a text function to text, and prints each cast.

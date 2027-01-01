@@ -63,7 +63,7 @@ impl StatementTyperState {
 
     /// [turso_core::dialect::StatementTyper::simplify].
     pub(crate) fn simplify(&self, expr: &mut Expr) {
-        crate::typing::expr::simplify_bool_arms(expr);
+        crate::typing::expr::simplify_bool_arms(expr, &self.typer);
     }
 
     /// Picks the pg_proc row of a call whose arguments are typed.

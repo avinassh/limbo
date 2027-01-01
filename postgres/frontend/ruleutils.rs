@@ -647,19 +647,20 @@ impl<'a> Printer<'a> {
                 } else {
                     " OR "
                 };
-                // makeAndExpr flattens a chain on the left into one BoolExpr. A BoolExpr on
-                // the right keeps its own parentheses.
-                let mut args = vec![&**right];
-                let mut first = &**left;
-                while let Expr::Binary(l, inner, r) = first {
-                    if inner != op {
-                        break;
+                // The BoolExpr is a list. The typed tree has it as a tree of halves with no
+                // parentheses, and an argument that is a BoolExpr of the same operator keeps
+                // its parentheses: `a AND (b AND c)`.
+                let mut args = Vec::new();
+                let mut rest = vec![&**right, &**left];
+                while let Some(arg) = rest.pop() {
+                    match arg {
+                        Expr::Binary(l, inner, r) if inner == op => {
+                            rest.push(r);
+                            rest.push(l);
+                        }
+                        arg => args.push(arg),
                     }
-                    args.push(r);
-                    first = l;
                 }
-                args.push(first);
-                args.reverse();
                 self.open_paren();
                 for (i, arg) in args.into_iter().enumerate() {
                     if i > 0 {
@@ -688,6 +689,10 @@ impl<'a> Printer<'a> {
                 });
                 self.close_paren();
                 Ok(())
+            }
+            // A BoolExpr that is an argument of a BoolExpr of the same operator.
+            Expr::Parenthesized(group) if group.len() == 1 => {
+                self.get_rule_expr(&group[0], showimplicit)
             }
             // FIXME(pg-ruleutils): get_sublink_expr. Here the bound tree has a planned
             // subquery's result. Printable subqueries are stand-ins by now.
@@ -1003,6 +1008,10 @@ impl<'a> Printer<'a> {
         let typed = match node {
             // A Var is one word.
             Expr::Column { .. } => return Ok(true),
+            // A BoolExpr that is an argument of a BoolExpr of the same operator.
+            Expr::Parenthesized(group) if group.len() == 1 => {
+                return self.is_simple_node(&group[0], parent)
+            }
             // BoolExpr.
             Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _)
             | Expr::Unary(ast::UnaryOperator::Not, _) => {

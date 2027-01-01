@@ -53,6 +53,47 @@ pub(super) fn make_bool_expr(or: bool, left: Expr, right: Expr) -> Expr {
     Expr::Binary(Box::new(left), operator, Box::new(right))
 }
 
+/// `makeBoolExpr` for a list of AND or OR with one or more `terms`. The tree has halves of the
+/// list, as the translator writes a list, so that its height grows with the logarithm of the
+/// length of the list.
+pub(super) fn make_bool_list(mut terms: Vec<Expr>, operator: Operator) -> Expr {
+    assert!(!terms.is_empty(), "a list of AND or OR has a term");
+    if terms.len() == 1 {
+        return terms.pop().expect("the list has one term");
+    }
+    let right = terms.split_off(terms.len().div_ceil(2));
+    Expr::Binary(
+        Box::new(make_bool_list(terms, operator)),
+        operator,
+        Box::new(make_bool_list(right, operator)),
+    )
+}
+
+/// The terms of the list of AND or OR in `expr`, from left to right. A half of the list and a
+/// group of the same operator in parentheses are not terms: their terms are.
+pub(super) fn bool_terms(expr: Expr, operator: Operator) -> Vec<Expr> {
+    let mut terms = Vec::new();
+    let mut rest = vec![expr];
+    while let Some(expr) = rest.pop() {
+        match expr {
+            Expr::Binary(left, same, right) if same == operator => {
+                rest.push(*right);
+                rest.push(*left);
+            }
+            Expr::Parenthesized(mut group) if is_group_of(&group, operator) => {
+                rest.push(*group.pop().expect("the group has one expression"));
+            }
+            term => terms.push(term),
+        }
+    }
+    terms
+}
+
+/// Whether `exprs`, in parentheses, is a group of `operator`: one AND or one OR.
+fn is_group_of(exprs: &[Box<Expr>], operator: Operator) -> bool {
+    matches!(exprs, [inner] if matches!(**inner, Expr::Binary(_, same, _) if same == operator))
+}
+
 /// `makeBoolExpr(NOT_EXPR, ...)`.
 pub(super) fn make_not(arg: Expr) -> Expr {
     Expr::Unary(UnaryOperator::Not, Box::new(arg))
@@ -102,6 +143,7 @@ pub(super) fn expression_returns_set(_expr: &Expr) -> bool {
 /// Port of `exprType`.
 pub(super) fn expr_type(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
     Ok(match expr {
+        Expr::Parenthesized(group) if group.len() == 1 => expr_type(cx, &group[0])?,
         Expr::Column { table, column, .. } => cx.column_type(*table, *column).ty.id.0,
         Expr::RowId { .. } => INT8OID,
         Expr::Binary(_, Operator::And | Operator::Or, _)
@@ -239,6 +281,7 @@ pub(super) fn select_common_typmod<'c, 'e>(
 /// Port of `exprCollation`. 0 when the type has none.
 pub(super) fn expr_collation(cx: &dyn ColumnTypes, expr: &Expr) -> Result<Oid> {
     Ok(match expr {
+        Expr::Parenthesized(group) if group.len() == 1 => expr_collation(cx, &group[0])?,
         Expr::Column { table, column, .. } => cx.column_type(*table, *column).collation.0,
         Expr::Binary(_, Operator::And | Operator::Or, _)
         | Expr::Unary(UnaryOperator::Not, _)
@@ -365,6 +408,8 @@ pub(super) fn for_each_child<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)
             visit(left);
             visit(right);
         }
+        // A group of AND or OR below the same operator.
+        Expr::Parenthesized(group) => group.iter().for_each(|expr| visit(expr)),
         Expr::Unary(_, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) => visit(arg),
         Expr::SubqueryResult { lhs: Some(lhs), .. } => visit(lhs),
         Expr::Typed(node) => node.for_each_child(visit),
@@ -396,6 +441,11 @@ pub(super) fn for_each_child_mut<'a>(
         Expr::Binary(left, _, right) => {
             visit(left)?;
             visit(right)?;
+        }
+        Expr::Parenthesized(group) => {
+            for expr in group.iter_mut() {
+                visit(expr)?;
+            }
         }
         Expr::Unary(_, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) => visit(arg)?,
         Expr::SubqueryResult { lhs: Some(lhs), .. } => visit(lhs)?,

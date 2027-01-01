@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 
-use turso_ast::typed::{BooleanTest, SqlValueFunction, Strategy};
+use turso_ast::typed::{BooleanTest, FunctionVolatility, SqlValueFunction, Strategy};
 use turso_ast::{
     self as ast, CoercionForm, CollationId, ColumnTypes, Datum, Expr, FunctionId,
     InSubqueryColumnTest, Operator, OperatorId, OperatorName, SubqueryType, TypeId, Typed,
@@ -33,11 +33,11 @@ use crate::typing::coerce::CoercionContext;
 use crate::typing::func::FuncDetailCode;
 use crate::typing::namespace::{get_collation_oid, QualifiedName};
 use crate::typing::nodes::{
-    as_typed, dialect_type, expression_returns_set, for_each_child, for_each_child_mut,
-    make_bool_const, make_bool_expr, make_const_node, make_not, typed,
+    as_typed, bool_terms, dialect_type, expression_returns_set, for_each_child, for_each_child_mut,
+    make_bool_const, make_bool_expr, make_bool_list, make_const_node, make_not, typed,
 };
 use crate::typing::oids::*;
-use crate::typing::typer::ParseState;
+use crate::typing::typer::{ParseState, TyperState};
 use turso_core::{LimboError, Result};
 
 /// What an operator means in a btree operator family. Ordered as PostgreSQL's `CompareType`.
@@ -1507,10 +1507,7 @@ fn contain_vars_of_level(cx: &dyn ColumnTypes, expr: &Expr) -> bool {
 /// `SELECT true OR 1 / 0 = 1` would fail. PostgreSQL's planner drops the right arm and returns
 /// true. PostgreSQL's parse analysis keeps both arms: pg_depend has the columns of the right
 /// arm, and pg_get_expr prints it.
-// FIXME(pg-const-fold): hand-codes simplify_or_arguments and simplify_and_arguments for a
-// written TRUE or FALSE. Constant folding in the planner replaces this, and also folds
-// `1 = 1 OR x`.
-pub(super) fn simplify_bool_arms(expr: &mut Expr) {
+pub(super) fn simplify_bool_arms(expr: &mut Expr, typer: &TyperState) {
     if let Expr::Typed(node) = expr {
         match &mut **node {
             // Core ran this step on an aggregate call, a window call and the body of an SQL
@@ -1518,22 +1515,119 @@ pub(super) fn simplify_bool_arms(expr: &mut Expr) {
             // PostgreSQL computes a constant argument before it inlines a body, so an arm that
             // has an argument in the place of a `$n` must stay.
             Typed::Aggregate { .. } | Typed::WindowFunc { .. } => return,
-            Typed::InlinableCall { call, body: _ } => return simplify_bool_arms(call),
+            Typed::InlinableCall { call, body: _ } => return simplify_bool_arms(call, typer),
             _ => {}
         }
     }
+    if let Expr::Binary(_, operator @ (Operator::And | Operator::Or), _) = expr {
+        let operator = *operator;
+        return simplify_bool_list(expr, operator, typer);
+    }
     let mut visit = |child: &mut Expr| -> Result<()> {
-        simplify_bool_arms(child);
+        simplify_bool_arms(child, typer);
         Ok(())
     };
     for_each_child_mut(expr, &mut visit).expect("the visitor does not fail");
-    let Expr::Binary(left, operator @ (Operator::And | Operator::Or), right) = expr else {
-        return;
-    };
-    let or = matches!(operator, Operator::Or);
-    if constant_bool(left) == Some(or) && can_drop_arm(right) {
-        *expr = std::mem::take(&mut **left);
+}
+
+/// Port of `simplify_or_arguments` and `simplify_and_arguments` for the list of AND or OR
+/// in `expr`. The planner reads the terms from left to right, also the terms of a group of
+/// the same operator in the list, and simplifies each one. At the first TRUE of OR or FALSE
+/// of AND it stops: the result is that constant, and it drops the terms before it. It never
+/// simplifies the terms after it. The tree of the list has no effect on the result:
+/// `false OR true OR false OR 1 / 0 = 1` is true, and so is `a / 0 = 1 OR true`.
+// FIXME(pg-const-fold): hand-codes simplify_or_arguments and simplify_and_arguments for a
+// written TRUE or FALSE. Core cannot compute a constant when it plans the statement. So a term
+// before the TRUE or FALSE that has a constant that can fail stays, and core computes that
+// constant when the statement starts. Core then also computes the rest of the term for each
+// row, which PostgreSQL does not. The other constants that the planner drops stay too.
+// Constant folding in the planner replaces this, and also folds `1 = 1 OR x`.
+fn simplify_bool_list(expr: &mut Expr, operator: Operator, typer: &TyperState) {
+    let stop_at = matches!(operator, Operator::Or);
+    let mut kept: Vec<Expr> = Vec::new();
+    let mut stopped = false;
+    for mut term in bool_terms(std::mem::take(expr), operator) {
+        if stopped && can_drop_arm(&term) {
+            continue;
+        }
+        simplify_bool_arms(&mut term, typer);
+        if !stopped && constant_bool(&term) == Some(stop_at) {
+            stopped = true;
+            kept.retain(|earlier| {
+                !can_drop_arm(earlier) || has_constant_that_can_fail(earlier, typer)
+            });
+        }
+        kept.push(term);
     }
+    *expr = make_bool_list(kept, operator);
+}
+
+/// Whether PostgreSQL's planner computes a part of `expr` that can fail, such as `1 / 0`
+/// (`eval_const_expressions`). See [is_planner_constant].
+fn has_constant_that_can_fail(expr: &Expr, typer: &TyperState) -> bool {
+    let mut can_fail = false;
+    is_planner_constant(expr, typer, &mut can_fail);
+    can_fail
+}
+
+/// Whether PostgreSQL's planner computes `expr` to a constant: its functions are immutable,
+/// and the values that it reads are constants. Sets `can_fail` when a part that the planner
+/// computes can fail: it calls a function that is not leakproof, or it reads a value from text.
+fn is_planner_constant(expr: &Expr, typer: &TyperState, can_fail: &mut bool) -> bool {
+    let mut children = true;
+    let Expr::Typed(node) = expr else {
+        // AND, OR, NOT and IS NULL are constant when their arguments are.
+        if !matches!(
+            expr,
+            Expr::Binary(_, Operator::And | Operator::Or, _)
+                | Expr::Parenthesized(_)
+                | Expr::Unary(UnaryOperator::Not, _)
+                | Expr::IsNull(_)
+                | Expr::NotNull(_)
+        ) {
+            return false;
+        }
+        for_each_child(expr, &mut |child| {
+            children &= is_planner_constant(child, typer, can_fail)
+        });
+        return children;
+    };
+    node.for_each_child(&mut |child| children &= is_planner_constant(child, typer, can_fail));
+    let (computed, fails) = match &**node {
+        Typed::Const { .. } => return true,
+        Typed::Relabel { .. }
+        | Typed::Collate { .. }
+        | Typed::Case { .. }
+        | Typed::Coalesce { .. }
+        | Typed::BooleanTest { .. }
+        | Typed::Row { .. } => (true, false),
+        Typed::CoerceViaIo { .. } => (true, true),
+        Typed::Array { multidims, .. } => (true, *multidims),
+        Typed::Func { .. }
+        | Typed::Op { .. }
+        | Typed::DistinctFrom { .. }
+        | Typed::NullIf { .. }
+        | Typed::ScalarArrayOp { .. }
+        | Typed::MinMax { .. }
+        | Typed::RowCompare { .. } => {
+            let functions = node.functions().iter().map(|id| typer.function_info(*id));
+            let mut immutable = true;
+            let mut fails = false;
+            for info in functions {
+                immutable &= info
+                    .as_ref()
+                    .is_ok_and(|info| info.volatility == FunctionVolatility::Immutable);
+                fails |= info.is_ok_and(|info| !info.leakproof);
+            }
+            (immutable, fails)
+        }
+        // A parameter, a column, a subquery, a stable function such as current_date, and a
+        // domain, which PostgreSQL never folds.
+        _ => return false,
+    };
+    let constant = computed && children;
+    *can_fail |= constant && fails;
+    constant
 }
 
 /// Returns the value of a non-NULL boolean constant.
@@ -1579,6 +1673,8 @@ fn can_drop_arm(expr: &Expr) -> bool {
         Expr::Binary(left, Operator::And | Operator::Or, right) => {
             can_drop_arm(left) && can_drop_arm(right)
         }
+        // A group of AND or OR below the same operator.
+        Expr::Parenthesized(group) => group.iter().all(|expr| can_drop_arm(expr)),
         Expr::Unary(UnaryOperator::Not, arg) | Expr::IsNull(arg) | Expr::NotNull(arg) => {
             can_drop_arm(arg)
         }

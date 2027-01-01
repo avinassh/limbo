@@ -169,6 +169,14 @@ impl ParseState<'_> {
         node: &mut Expr,
         context: &mut CollationState,
     ) -> Result<()> {
+        if let Expr::Parenthesized(group) = node {
+            // A group of AND or OR below the same operator. The parentheses are no node of
+            // PostgreSQL.
+            let [group] = group.as_mut_slice() else {
+                return Err(nodes::unrecognized(node));
+            };
+            return self.assign_collations_walker(group, context);
+        }
         let mut loccontext = CollationState::new();
         let collation;
         let strength;
