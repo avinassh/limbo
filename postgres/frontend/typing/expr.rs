@@ -959,6 +959,21 @@ impl ParseState<'_> {
     }
 
     fn between_comparison(&mut self, opname: &str, left: &Expr, right: &Expr) -> Result<Expr> {
+        // PostgreSQL types each operand again for each comparison that uses it, so a BETWEEN
+        // in the operand of another BETWEEN doubles the work and the memory. Turso stops with
+        // 54001 before the copies take too much time or memory. PostgreSQL has no such limit,
+        // so it runs deeper nestings.
+        *self.between_copies += expr_nodes(left) + expr_nodes(right);
+        if *self.between_copies > MAX_BETWEEN_COPIES {
+            return Err(Report::new(
+                errcodes::ERRCODE_STATEMENT_TOO_COMPLEX,
+                "statement is too complex",
+            )
+            .detail(format!(
+                "The comparisons of BETWEEN copy more than {MAX_BETWEEN_COPIES} nodes."
+            ))
+            .into());
+        }
         // FIXME(pg-typer-hooks): PostgreSQL types the operand again here. A call inside it
         // keeps its first resolution, even if a parameter now has a type. Typing the
         // operand's syntax again replaces this.
@@ -1369,6 +1384,23 @@ impl ParseState<'_> {
         }
         Ok(comparisons)
     }
+}
+
+/// The most nodes that the comparisons of BETWEEN can copy in one statement. Each BETWEEN in
+/// the operand of another one doubles the copies: 13 nested BETWEENs of constants copy about
+/// 98,000 nodes, 14 copy about 196,000, and 20 copy about 12 million. PostgreSQL types 20
+/// levels in about 9 seconds.
+const MAX_BETWEEN_COPIES: usize = 100_000;
+
+/// The number of nodes of `expr`.
+fn expr_nodes(expr: &Expr) -> usize {
+    let mut nodes = 0;
+    turso_core::walk_expr(expr, &mut |_: &Expr| -> Result<turso_core::WalkControl> {
+        nodes += 1;
+        Ok(turso_core::WalkControl::Continue)
+    })
+    .expect("the visitor does not fail");
+    nodes
 }
 
 /// The check in `transformSubLink` that the left side has one value for each subquery column.

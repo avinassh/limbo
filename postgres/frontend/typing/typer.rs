@@ -53,6 +53,7 @@ impl TyperState {
         StatementTyperState {
             typer: self.clone(),
             params: Params { types: Vec::new() },
+            between_copies: 0,
             callers: Vec::new(),
         }
     }
@@ -84,6 +85,8 @@ pub(super) struct Params {
 pub(crate) struct StatementTyperState {
     pub(super) typer: TyperState,
     pub(super) params: Params,
+    /// The nodes that the statement copied for the comparisons of BETWEEN.
+    between_copies: usize,
     /// The typers that the bodies of SQL functions being bound replaced, innermost last.
     callers: Vec<TyperState>,
 }
@@ -115,6 +118,7 @@ impl StatementTyperState {
         ParseState {
             typer: &self.typer,
             params: &mut self.params,
+            between_copies: &mut self.between_copies,
             cx,
         }
     }
@@ -125,6 +129,8 @@ impl StatementTyperState {
 pub(super) struct ParseState<'p> {
     typer: &'p TyperState,
     pub(super) params: &'p mut Params,
+    /// [StatementTyperState::between_copies].
+    pub(super) between_copies: &'p mut usize,
     pub(super) cx: &'p dyn ColumnTypes,
 }
 

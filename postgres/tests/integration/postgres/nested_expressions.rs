@@ -63,6 +63,30 @@ fn a_chain_of_one_operator_gets_one_level_for_each_operator() {
     });
 }
 
+/// PostgreSQL types the operand of BETWEEN once for each of its two
+/// comparisons, so each nested BETWEEN doubles the work. 33 levels took all
+/// the memory and stopped the process. The typer stops at a budget of copied
+/// nodes.
+#[test]
+fn nested_between_past_the_budget_is_an_error() {
+    on_stack(WORKER_STACK, |conn| {
+        let between = |depth: usize| {
+            format!(
+                "SELECT {}true{}",
+                "(".repeat(depth),
+                " BETWEEN false AND true)".repeat(depth)
+            )
+        };
+        assert_eq!(value(conn, &between(13)), "t");
+        for depth in [14, 40] {
+            let err = conn.execute(between(depth)).unwrap_err();
+            assert_eq!(err.sqlstate, "54001", "{depth}: {err}");
+            assert_eq!(err.message, "statement is too complex");
+        }
+        conn.execute("SELECT 42::bigint").unwrap();
+    });
+}
+
 /// Issue 10268: tursopg refused more than about 16 nested scalar subqueries,/// Issue 10268: tursopg refused more than about 16 nested scalar subqueries,
 /// because the decoder of the parse tree stopped at 100 messages. A depth up
 /// to the limit of the expression height runs.
