@@ -7465,11 +7465,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 entry.remove();
             }
         }
-        let start = RowID::new(table_id, RowKey::Int(i64::MIN));
-        let end = RowID::new(table_id, RowKey::Int(i64::MAX));
-        for entry in self.rows.range(start..=end) {
-            entry.remove();
-        }
+        self.rows.remove_table(table_id);
     }
 
     #[spec(
@@ -8546,34 +8542,26 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .min(*self.backfill_floor.read());
 
         let mut dropped = 0;
-        let mut processed = 0;
-        let mut last_key: Option<RowID> = None;
 
         // Resume strictly after the last key processed by the previous pass.
         let start_bound = match self.gc_table_cursor.lock().clone() {
             Some(k) => Bound::Excluded(k),
             None => Bound::Unbounded,
         };
-        for entry in self.rows.range((start_bound, Bound::Unbounded)) {
-            if processed >= max_chains {
-                break;
-            }
+        let walk = self.rows.for_each_chain_mut(
+            (start_bound, Bound::Unbounded),
+            max_chains,
+            !passive,
             // GC floor: retain rows of a freshly-materialized btree not yet visible to all readers.
-            if !self.rootpage_gc_protected(&entry.key().table_id, min_reader_mark) {
-                let mut versions = entry.value().write();
-                dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
-                if !passive && versions.is_empty() {
-                    entry.remove();
-                }
-            }
-            last_key = Some(entry.key().clone());
-            processed += 1;
-        }
+            |table_id| self.rootpage_gc_protected(&table_id, min_reader_mark),
+            |versions| dropped += self.gc_chain_now(versions, lwm, ckpt_max, min_reader_mark),
+        );
+        let processed = walk.visited;
 
         // If we processed fewer chains than the budget, the range was
         // exhausted — wrap the cursor to the start for the next pass.
         let table_wrapped = processed < max_chains;
-        *self.gc_table_cursor.lock() = if table_wrapped { None } else { last_key };
+        *self.gc_table_cursor.lock() = if table_wrapped { None } else { walk.last };
 
         // Sweep index chains with their own bounded, resumable budget (see
         // `gc_index_incremental`). Each map has an independent cursor so a
@@ -8724,20 +8712,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .min(*self.backfill_floor.read())
             .min(reader_mark_floor);
 
-        // The iterator goes on past the last key it gave out, so the loop can unlink
-        // the entry that it is at.
-        for entry in self.rows.iter() {
+        self.rows.for_each_chain_mut(
+            ..,
+            usize::MAX,
+            remove_empty_slots,
             // GC floor: retain rows of a freshly-materialized btree not yet visible to all readers.
-            if self.rootpage_gc_protected(&entry.key().table_id, min_reader_mark) {
-                continue;
-            }
-            let mut versions = entry.value().write();
-            dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
-            Self::collect_referenced_txids(&versions, referenced_tx_ids);
-            if remove_empty_slots && versions.is_empty() {
-                entry.remove();
-            }
-        }
+            |table_id| self.rootpage_gc_protected(&table_id, min_reader_mark),
+            |versions| {
+                dropped += self.gc_chain_now(versions, lwm, ckpt_max, min_reader_mark);
+                Self::collect_referenced_txids(versions, referenced_tx_ids);
+            },
+        );
         dropped
     }
 

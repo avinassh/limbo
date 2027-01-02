@@ -24,9 +24,10 @@
 //! ([`VersionSlot`]), and [`RowEntry::remove`] sets it when it takes the chain out of
 //! the map.
 //!
-//! No closure that the map runs while it holds a leaf latch takes another lock. GC locks
-//! a chain and then removes it from the map, so a closure that locked a chain under a
-//! leaf latch could deadlock with GC.
+//! No closure that the map runs while it holds a leaf latch waits for another lock. GC
+//! locks a chain and then removes it from the map, so a closure that waited for a chain
+//! under a leaf latch could deadlock with GC. [`TableRows::for_each_chain_mut`] only tries
+//! the lock of a chain under a leaf latch.
 
 use std::ops::{Bound, ControlFlow, Deref, RangeBounds, RangeInclusive};
 use std::ptr::NonNull;
@@ -34,9 +35,9 @@ use std::ptr::NonNull;
 use crate::alloc::{ConcurrentAllocator, Layout, TryReserveError};
 use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::Arc;
-use crate::sync::RwLock;
+use crate::sync::{RwLock, RwLockWriteGuard};
 
-use super::{MVTableId, RowID, RowKey, RowVersions};
+use super::{MVTableId, RowID, RowKey, RowVersionChain, RowVersions};
 
 /// The version chain of a row in a lock, and whether GC took the chain out of the map
 /// that held it. [`super::RowVersions`] is an `Arc` of it. It dereferences to the lock,
@@ -139,45 +140,9 @@ fn row_of(id: &RowID) -> i64 {
     }
 }
 
-/// The first table and the first row id in it that a range starting at `bound` holds,
-/// or `None` if no row id is at or after `bound`. A record key orders after all the
-/// integer keys of its table and before the next table.
-fn range_start(bound: Bound<&RowID>) -> Option<(i64, i64)> {
-    let next_table = |id: &RowID| Some((id.table_id.0.checked_add(1)?, i64::MIN));
-    match bound {
-        Bound::Unbounded => Some((i64::MIN, i64::MIN)),
-        Bound::Included(id) => match id.row_id {
-            RowKey::Int(row_id) => Some((id.table_id.0, row_id)),
-            RowKey::Record(_) => next_table(id),
-        },
-        Bound::Excluded(id) => match id.row_id {
-            RowKey::Int(i64::MAX) | RowKey::Record(_) => next_table(id),
-            RowKey::Int(row_id) => Some((id.table_id.0, row_id + 1)),
-        },
-    }
-}
-
-/// The last table and the last row id in it that a range ending at `bound` holds, or
-/// `None` if no row id is at or before `bound`.
-fn range_end(bound: Bound<&RowID>) -> Option<(i64, i64)> {
-    match bound {
-        Bound::Unbounded => Some((i64::MAX, i64::MAX)),
-        Bound::Included(id) => Some((id.table_id.0, row_of_end(id))),
-        Bound::Excluded(id) => match id.row_id {
-            RowKey::Int(i64::MIN) => Some((id.table_id.0.checked_sub(1)?, i64::MAX)),
-            RowKey::Int(row_id) => Some((id.table_id.0, row_id - 1)),
-            RowKey::Record(_) => Some((id.table_id.0, i64::MAX)),
-        },
-    }
-}
-
-/// The last row id that a range ending at `id`, included, holds in the table of `id`.
-fn row_of_end(id: &RowID) -> i64 {
-    match id.row_id {
-        RowKey::Int(row_id) => row_id,
-        RowKey::Record(_) => i64::MAX,
-    }
-}
+/// How many entries a walk of [`TableRows::for_each_chain_mut`] keeps for after its scan,
+/// at most. The scan stops there, and the walk handles them before it scans on.
+const VISIT_BATCH: usize = 64;
 
 /// The map from the row id of a table row to its version chain. See the module
 /// documentation.
@@ -185,6 +150,14 @@ pub struct TableRows<A: ConcurrentAllocator> {
     /// The tree of each table that has had a row in the map. Trees are never removed.
     tables: Directory<A>,
     alloc: A,
+}
+
+/// Where a walk of [`TableRows::for_each_chain_mut`] stopped.
+pub(super) struct ChainWalk {
+    /// The number of entries that the walk visited.
+    pub(super) visited: usize,
+    /// The row id of the last entry that the walk visited.
+    pub(super) last: Option<RowID>,
 }
 
 impl<A: ConcurrentAllocator> TableRows<A> {
@@ -283,18 +256,46 @@ impl<A: ConcurrentAllocator> TableRows<A> {
         })
     }
 
+    /// Removes all the entries of the table `table_id`. An entry that another thread
+    /// inserts meanwhile may stay.
+    pub(super) fn remove_table(&self, table_id: MVTableId) {
+        let Some(tree) = self.table(table_id) else {
+            return;
+        };
+        // A walk that removes the entry it is at must look for the next one again. So
+        // the scan takes a batch of row ids first, and the removals follow it.
+        let mut batch = Vec::with_capacity(VISIT_BATCH);
+        let mut from = Bound::Unbounded;
+        loop {
+            tree.scan::<i64, ()>((from, Bound::Unbounded), |row_id, _| {
+                batch.push(*row_id);
+                if batch.len() == VISIT_BATCH {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            let Some(&last) = batch.last() else {
+                return;
+            };
+            for row_id in batch.drain(..) {
+                if let Some(chain) = tree.remove(&row_id) {
+                    chain.mark_unlinked();
+                }
+            }
+            if last == i64::MAX {
+                return;
+            }
+            from = Bound::Excluded(last);
+        }
+    }
+
     /// The entries whose row ids lie in `range`, in order, and in reverse from the back.
     /// The iterator holds no latch between its steps: an entry that another thread
     /// inserts or removes meanwhile may or may not show, and an entry present for the
     /// whole walk shows once.
     pub fn range(&self, range: impl RangeBounds<RowID>) -> RowRange<'_, A> {
-        let bounds = match (
-            range_start(range.start_bound()),
-            range_end(range.end_bound()),
-        ) {
-            (Some(start), Some(end)) if start.0 <= end.0 => Some((start, end)),
-            _ => None,
-        };
+        let bounds = range_bounds(&range);
         RowRange {
             map: self,
             start: bounds.map_or((0, 0), |(start, _)| start),
@@ -310,12 +311,116 @@ impl<A: ConcurrentAllocator> TableRows<A> {
         self.range(..)
     }
 
+    /// Runs `visit` on the chain of each entry whose row id lies in `range`, in order,
+    /// with the chain locked for writes, until it has visited `limit` entries. Skips the
+    /// tables for which `skip_table` returns true. If `remove_empty`, removes each entry
+    /// whose chain is empty after the visit, if the chain is still empty when the walk
+    /// removes it. As with [`Self::range`], an entry that another thread inserts or
+    /// removes meanwhile may or may not be visited.
+    ///
+    /// GC walks the map with this function. An iterator clones the `Arc` of each chain,
+    /// and it looks for its next entry again after each removal in the leaf it is in.
+    /// This walk visits a chain while the scan of the tree holds the leaf of the entry
+    /// latched shared, so it clones only the chains that it must handle after the
+    /// scan. So `visit` must not wait for a lock or use the map, and writers of the leaf
+    /// wait while it runs. A chain that another thread holds, and an entry to remove,
+    /// the walk handles after the scan lets go of the leaf.
+    pub(super) fn for_each_chain_mut(
+        &self,
+        range: impl RangeBounds<RowID>,
+        limit: usize,
+        remove_empty: bool,
+        mut skip_table: impl FnMut(MVTableId) -> bool,
+        mut visit: impl FnMut(&mut RowVersionChain<A>),
+    ) -> ChainWalk {
+        let mut walk = ChainWalk {
+            visited: 0,
+            last: None,
+        };
+        let Some((start, end)) = range_bounds(&range) else {
+            return walk;
+        };
+        // The chains to handle after the scan, with whether the scan visited them.
+        let mut later: Vec<(i64, RowVersions<A>, bool)> = Vec::with_capacity(VISIT_BATCH);
+        let mut next_table = Some(start.0);
+        while let Some(low) = next_table {
+            if walk.visited == limit {
+                break;
+            }
+            let Some((table_id, tree)) = self.tables.first_copied(low..=end.0) else {
+                break;
+            };
+            next_table = table_id.checked_add(1).filter(|next| *next <= end.0);
+            let table = MVTableId(table_id);
+            let first = if table_id == start.0 {
+                start.1
+            } else {
+                i64::MIN
+            };
+            let last = if table_id == end.0 { end.1 } else { i64::MAX };
+            if first > last || skip_table(table) {
+                continue;
+            }
+            // SAFETY: as in `table`.
+            let tree = unsafe { tree.0.as_ref() };
+            let mut from = Bound::Included(first);
+            loop {
+                let mut scanned = None;
+                let stopped = tree.scan((from, Bound::Included(last)), |row_id, chain| {
+                    scanned = Some(*row_id);
+                    walk.visited += 1;
+                    match try_write_in_scan(chain) {
+                        Some(mut versions) => {
+                            visit(&mut versions);
+                            if remove_empty && versions.is_empty() {
+                                later.push((*row_id, chain.clone(), true));
+                            }
+                        }
+                        None => later.push((*row_id, chain.clone(), false)),
+                    }
+                    if walk.visited == limit || later.len() == VISIT_BATCH {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                for (row_id, chain, visited) in later.drain(..) {
+                    let mut versions = chain.write();
+                    if chain.is_unlinked() {
+                        continue;
+                    }
+                    if !visited {
+                        visit(&mut versions);
+                    }
+                    // GC removes a chain only while it holds the write lock of the chain,
+                    // and the flag tells a writer that gets the lock after that to retry.
+                    if remove_empty
+                        && versions.is_empty()
+                        && tree
+                            .remove_if(&row_id, |_, held| Arc::ptr_eq(held, &chain))
+                            .is_some()
+                    {
+                        chain.mark_unlinked();
+                    }
+                }
+                let Some(row_id) = scanned else {
+                    break;
+                };
+                walk.last = Some(RowID::new(table, RowKey::Int(row_id)));
+                if stopped.is_none() || walk.visited == limit || row_id == last {
+                    break;
+                }
+                from = Bound::Excluded(row_id);
+            }
+        }
+        walk
+    }
+
     /// The trees of all the tables, in the order of their table ids.
-    fn trees(&self) -> Vec<&RowTree<A>> {
+    fn trees(&self) -> Vec<(i64, TreeRef<A>)> {
         let mut trees = Vec::new();
-        self.tables.scan::<i64, ()>(.., |_, tree| {
-            // SAFETY: the directory keeps its trees until `self` is dropped.
-            trees.push(unsafe { tree.0.as_ref() });
+        self.tables.scan::<i64, ()>(.., |table_id, tree| {
+            trees.push((*table_id, *tree));
             ControlFlow::Continue(())
         });
         trees
@@ -323,13 +428,18 @@ impl<A: ConcurrentAllocator> TableRows<A> {
 
     /// Whether the map holds no entry, at some moment during the call for each table.
     pub fn is_empty(&self) -> bool {
-        self.trees().into_iter().all(RowTree::is_empty)
+        self.trees().into_iter().all(|(_, tree)| {
+            // SAFETY: as in `table`.
+            unsafe { tree.0.as_ref() }.is_empty()
+        })
     }
 
     /// The number of entries. Walks the whole map: not for hot paths.
     pub fn len(&self) -> usize {
         let mut len = 0;
-        for tree in self.trees() {
+        for (_, tree) in self.trees() {
+            // SAFETY: as in `table`.
+            let tree = unsafe { tree.0.as_ref() };
             tree.scan::<i64, ()>(.., |_, _| {
                 len += 1;
                 ControlFlow::Continue(())
@@ -340,20 +450,15 @@ impl<A: ConcurrentAllocator> TableRows<A> {
 
     /// Removes all the entries.
     pub fn clear(&self) {
-        for entry in self.iter() {
-            entry.remove();
+        for (table_id, _) in self.trees() {
+            self.remove_table(MVTableId(table_id));
         }
     }
 }
 
 impl<A: ConcurrentAllocator> Drop for TableRows<A> {
     fn drop(&mut self) {
-        let mut trees = Vec::new();
-        self.tables.scan::<i64, ()>(.., |_, tree| {
-            trees.push(*tree);
-            ControlFlow::Continue(())
-        });
-        for tree in trees {
+        for (_, tree) in self.trees() {
             // SAFETY: each tree came from `Box::leak` in `table_or_insert`, and the
             // directory holds it once. Nothing uses it after the map is dropped.
             drop(unsafe { Box::from_raw(tree.0.as_ptr()) });
@@ -366,6 +471,76 @@ impl<A: ConcurrentAllocator> std::fmt::Debug for TableRows<A> {
         f.debug_map()
             .entries(self.iter().map(|entry| (entry.key, entry.value)))
             .finish()
+    }
+}
+
+/// The write lock of `chain`, if no thread holds the chain, for a scan that holds the
+/// leaf of its entry. It does not wait: a thread that holds the chain may wait for the
+/// leaf, as GC does when it removes an entry.
+#[inline]
+fn try_write_in_scan<C>(chain: &VersionSlot<C>) -> Option<RwLockWriteGuard<'_, C>> {
+    // Under Shuttle, a lock is a point where the scheduler can run another thread. A
+    // thread that then waits for the latch of the leaf spins without a return to the
+    // scheduler, so the thread that holds the latch never runs again. So the scan takes
+    // no lock, and the walk visits each chain after the scan.
+    #[cfg(shuttle)]
+    {
+        let _ = chain;
+        None
+    }
+    #[cfg(not(shuttle))]
+    chain.try_write()
+}
+
+/// The first and the last table and row id of `range`, or `None` if no row id lies in
+/// it.
+fn range_bounds(range: &impl RangeBounds<RowID>) -> Option<((i64, i64), (i64, i64))> {
+    match (
+        range_start(range.start_bound()),
+        range_end(range.end_bound()),
+    ) {
+        (Some(start), Some(end)) if start.0 <= end.0 => Some((start, end)),
+        _ => None,
+    }
+}
+
+/// The first table and the first row id in it that a range starting at `bound` holds,
+/// or `None` if no row id is at or after `bound`. A record key orders after all the
+/// integer keys of its table and before the next table.
+fn range_start(bound: Bound<&RowID>) -> Option<(i64, i64)> {
+    let next_table = |id: &RowID| Some((id.table_id.0.checked_add(1)?, i64::MIN));
+    match bound {
+        Bound::Unbounded => Some((i64::MIN, i64::MIN)),
+        Bound::Included(id) => match id.row_id {
+            RowKey::Int(row_id) => Some((id.table_id.0, row_id)),
+            RowKey::Record(_) => next_table(id),
+        },
+        Bound::Excluded(id) => match id.row_id {
+            RowKey::Int(i64::MAX) | RowKey::Record(_) => next_table(id),
+            RowKey::Int(row_id) => Some((id.table_id.0, row_id + 1)),
+        },
+    }
+}
+
+/// The last table and the last row id in it that a range ending at `bound` holds, or
+/// `None` if no row id is at or before `bound`.
+fn range_end(bound: Bound<&RowID>) -> Option<(i64, i64)> {
+    match bound {
+        Bound::Unbounded => Some((i64::MAX, i64::MAX)),
+        Bound::Included(id) => Some((id.table_id.0, row_of_end(id))),
+        Bound::Excluded(id) => match id.row_id {
+            RowKey::Int(i64::MIN) => Some((id.table_id.0.checked_sub(1)?, i64::MAX)),
+            RowKey::Int(row_id) => Some((id.table_id.0, row_id - 1)),
+            RowKey::Record(_) => Some((id.table_id.0, i64::MAX)),
+        },
+    }
+}
+
+/// The last row id that a range ending at `id`, included, holds in the table of `id`.
+fn row_of_end(id: &RowID) -> i64 {
+    match id.row_id {
+        RowKey::Int(row_id) => row_id,
+        RowKey::Record(_) => i64::MAX,
     }
 }
 
@@ -657,19 +832,12 @@ mod tests {
     fn map_of(rows: &[(i64, i64)]) -> TableRows<TursoAllocator> {
         let map = TableRows::new_in(TursoAllocator);
         for &(table, row_id) in rows {
-            map.insert(
-                row(table, row_id),
-                Arc::new(VersionSlot::new(<super::super::RowVersionChain<
-                    TursoAllocator,
-                > as crate::alloc::TursoVecInExt<_, _>>::new_in(
-                    TursoAllocator
-                ))),
-            );
+            map.insert(row(table, row_id), chain());
         }
         map
     }
 
-    fn keys(entries: impl Iterator<Item = RowEntry<'static, TursoAllocator>>) -> Vec<(i64, i64)> {
+    fn keys<'a>(entries: impl Iterator<Item = RowEntry<'a, TursoAllocator>>) -> Vec<(i64, i64)> {
         entries
             .map(|entry| (entry.key().table_id.0, row_of(entry.key())))
             .collect()
@@ -762,6 +930,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn chain() -> RowVersions<TursoAllocator> {
+        Arc::new(VersionSlot::new(
+            <RowVersionChain<TursoAllocator> as crate::alloc::TursoVecInExt<_, _>>::new_in(
+                TursoAllocator,
+            ),
+        ))
+    }
+
+    fn version() -> super::super::RowVersion {
+        super::super::RowVersion::new(1, None, None, None, false)
+    }
+
+    /// The GC walk visits each chain once, across tables and past its batches, and
+    /// removes the entries whose chains it leaves empty.
+    #[test]
+    fn chain_walk_visits_each_chain_and_removes_the_emptied() {
+        let mut rows: Vec<(i64, i64)> = (1..=200).map(|row_id| (-3, row_id)).collect();
+        rows.extend([(-2, 5), (-1, 1), (-1, 2)]);
+        let map = map_of(&rows);
+        // The chains of even row ids keep a version.
+        for &(table, row_id) in &rows {
+            if row_id % 2 == 0 {
+                map.get(&row(table, row_id))
+                    .unwrap()
+                    .value()
+                    .write()
+                    .push(version());
+            }
+        }
+        let emptied = map.get(&row(-3, 1)).unwrap();
+        // Another thread holds one chain for a while, so the walk visits it after a scan.
+        let held = map.get(&row(-3, 100)).unwrap().value().clone();
+        let holding = std::sync::Barrier::new(2);
+        let mut visits = 0;
+        let walk = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _guard = held.write();
+                holding.wait();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            });
+            holding.wait();
+            map.for_each_chain_mut(.., usize::MAX, true, |_| false, |_| visits += 1)
+        });
+        assert_eq!(visits, rows.len());
+        assert_eq!(walk.visited, rows.len());
+        assert_eq!(walk.last, Some(row(-1, 2)));
+        let kept: Vec<(i64, i64)> = rows
+            .iter()
+            .copied()
+            .filter(|(_, row_id)| row_id % 2 == 0)
+            .collect();
+        assert_eq!(keys(map.iter()), kept);
+        assert!(emptied.is_removed());
+    }
+
+    /// A GC walk stops after `limit` entries, a walk from where it stopped visits the
+    /// rest, and a walk skips the tables that `skip_table` names.
+    #[test]
+    fn chain_walk_stops_at_limit_and_skips_tables() {
+        let rows: Vec<(i64, i64)> = [-2, -1]
+            .into_iter()
+            .flat_map(|table| (1..=100).map(move |row_id| (table, row_id)))
+            .collect();
+        let map = map_of(&rows);
+        let first = map.for_each_chain_mut(.., 150, false, |_| false, |_| {});
+        assert_eq!(first.visited, 150);
+        assert_eq!(first.last, Some(row(-1, 50)));
+        let rest = map.for_each_chain_mut(
+            (Bound::Excluded(row(-1, 50)), Bound::Unbounded),
+            150,
+            false,
+            |_| false,
+            |_| {},
+        );
+        assert_eq!(rest.visited, 50);
+        assert_eq!(rest.last, Some(row(-1, 100)));
+        assert_eq!(map.len(), 200);
+
+        let walk = map.for_each_chain_mut(.., usize::MAX, true, |table| table.0 == -2, |_| {});
+        assert_eq!(walk.visited, 100);
+        let table_two: Vec<(i64, i64)> = (1..=100).map(|row_id| (-2, row_id)).collect();
+        assert_eq!(keys(map.iter()), table_two);
     }
 
     #[test]
