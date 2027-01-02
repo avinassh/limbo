@@ -225,8 +225,8 @@ path = "condition_benchmark.rs"
 harness = false
 
 [[bench]]
-name = "mvcc_rows_scale"
-path = "mvcc_rows_scale.rs"
+name = "mvcc_rows_benchmark"
+path = "mvcc_rows_benchmark.rs"
 harness = false
 
 [lints]
