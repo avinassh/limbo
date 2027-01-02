@@ -3598,6 +3598,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     // That lock waits out open MVCC txs, so no old reader can see a later rewrite.
                     self.mvstore
                         .drop_unused_row_versions_unlink_empty_at(WalPos::STAGED);
+                    // The trees of tables that have no row left, such as dropped tables.
+                    self.mvstore.free_empty_row_trees();
                 } else {
                     // Passive: drop superseded history and empty slots. Rule 3 also
                     // drops last currents when idle (`lwm == MAX`); with open

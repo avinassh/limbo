@@ -14,8 +14,11 @@
 //! read the full keys, in the leaves. In a tree of one table, the 2 bytes are bytes of
 //! the row ids that are different.
 //!
-//! The directory never removes a tree, so a reference to a tree is valid as long as the
-//! map. A table that is dropped keeps an empty tree until the map is dropped.
+//! [`TableRows::free_empty_trees`] frees each tree that holds no entry, so that a table
+//! that is dropped, or that has no rows left, keeps no memory. A lookup holds no count on
+//! the tree that it reads, so that call runs only while no other thread uses the map. An
+//! entry refers to no tree, and a walk ([`RowRange`]) holds a count on the tree that it
+//! walks, so a cursor can keep them while a checkpoint frees trees.
 //!
 //! The B+-tree gives out no references into its nodes. So a lookup and an iterator give
 //! out a [`RowEntry`], which holds a clone of the key and of the `Arc` of the chain. A
@@ -33,7 +36,7 @@ use std::ops::{Bound, ControlFlow, Deref, RangeBounds, RangeInclusive};
 use std::ptr::NonNull;
 
 use crate::alloc::{ConcurrentAllocator, Layout, TryReserveError};
-use crate::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::sync::Arc;
 use crate::sync::{RwLock, RwLockWriteGuard};
 
@@ -110,9 +113,17 @@ unsafe impl<A: ConcurrentAllocator> bbtree::Allocator for PageAllocator<A> {
 /// The rows of one table, keyed by row id.
 type RowTree<A> = bbtree::BBTreeMap<i64, RowVersions<A>, bbtree::Auto, PageAllocator<A>>;
 
+/// The tree of a table in the directory, and the walks that hold it.
+struct TableTree<A: ConcurrentAllocator> {
+    rows: RowTree<A>,
+    /// The number of walks ([`TableWalk`]) over the tree. [`TableRows::free_empty_trees`]
+    /// keeps a tree that a walk holds.
+    walks: AtomicUsize,
+}
+
 /// A tree of the directory. The [`TableRows`] that holds it in its directory owns it,
-/// and frees it when it is dropped.
-struct TreeRef<A: ConcurrentAllocator>(NonNull<RowTree<A>>);
+/// and frees it in [`TableRows::free_empty_trees`] or when it is dropped.
+struct TreeRef<A: ConcurrentAllocator>(NonNull<TableTree<A>>);
 
 impl<A: ConcurrentAllocator> Clone for TreeRef<A> {
     fn clone(&self) -> Self {
@@ -122,9 +133,9 @@ impl<A: ConcurrentAllocator> Clone for TreeRef<A> {
 
 impl<A: ConcurrentAllocator> Copy for TreeRef<A> {}
 
-// SAFETY: a `TreeRef` is a shared reference to a tree, and the thread that drops the
-// directory frees the tree. So it can go to other threads when the tree can be shared
-// and sent.
+// SAFETY: a `TreeRef` is a shared reference to a tree. The thread that frees the tree
+// owns the map, or no other thread uses the map then (`TableRows::free_empty_trees`).
+// So it can go to other threads when the tree can be shared and sent.
 unsafe impl<A: ConcurrentAllocator> Send for TreeRef<A> where RowTree<A>: Send + Sync {}
 // SAFETY: as for `Send`: a shared `TreeRef` gives only shared references to the tree.
 unsafe impl<A: ConcurrentAllocator> Sync for TreeRef<A> where RowTree<A>: Send + Sync {}
@@ -147,7 +158,8 @@ const VISIT_BATCH: usize = 64;
 /// The map from the row id of a table row to its version chain. See the module
 /// documentation.
 pub struct TableRows<A: ConcurrentAllocator> {
-    /// The tree of each table that has had a row in the map. Trees are never removed.
+    /// The tree of each table that has had a row in the map since
+    /// [`Self::free_empty_trees`] last ran.
     tables: Directory<A>,
     alloc: A,
 }
@@ -170,20 +182,23 @@ impl<A: ConcurrentAllocator> TableRows<A> {
 
     /// The tree of `table_id`, if the table has one.
     #[inline]
-    fn table(&self, table_id: MVTableId) -> Option<&RowTree<A>> {
+    fn table(&self, table_id: MVTableId) -> Option<&TableTree<A>> {
         let tree = self.tables.get_copied(&table_id.0)?;
-        // SAFETY: the directory keeps its trees until `self` is dropped.
+        // SAFETY: the directory holds the tree. Only `free_empty_trees` frees a tree that
+        // the map holds, while no other thread uses the map, and the callers of this
+        // function keep the reference only while they use the map or hold a walk count.
         Some(unsafe { tree.0.as_ref() })
     }
 
     /// The tree of `table_id`, after it adds one if the table has none.
-    fn table_or_insert(&self, table_id: MVTableId) -> Result<&RowTree<A>, TryReserveError> {
+    fn table_or_insert(&self, table_id: MVTableId) -> Result<&TableTree<A>, TryReserveError> {
         if let Some(tree) = self.table(table_id) {
             return Ok(tree);
         }
-        let fresh = NonNull::from(Box::leak(Box::new(RowTree::new_in(PageAllocator(
-            self.alloc.clone(),
-        )))));
+        let fresh = NonNull::from(Box::leak(Box::new(TableTree {
+            rows: RowTree::new_in(PageAllocator(self.alloc.clone())),
+            walks: AtomicUsize::new(0),
+        })));
         let held = self
             .tables
             .get_or_insert(table_id.0, TreeRef(fresh), |_, held| *held);
@@ -194,17 +209,16 @@ impl<A: ConcurrentAllocator> TableRows<A> {
             drop(unsafe { Box::from_raw(fresh.as_ptr()) });
         }
         let held = held.map_err(|_| TryReserveError)?;
-        // SAFETY: the directory keeps its trees until `self` is dropped.
+        // SAFETY: as in `table`.
         Ok(unsafe { held.0.as_ref() })
     }
 
     /// The entry of `id`, if the map holds one.
     #[inline]
     pub fn get(&self, id: &RowID) -> Option<RowEntry<'_, A>> {
-        let tree = self.table(id.table_id)?;
-        let value = tree.get_cloned(&row_of(id))?;
+        let value = self.table(id.table_id)?.rows.get_cloned(&row_of(id))?;
         Some(RowEntry {
-            tree,
+            map: self,
             key: id.clone(),
             value,
         })
@@ -217,7 +231,7 @@ impl<A: ConcurrentAllocator> TableRows<A> {
         id: RowID,
         make: impl FnOnce() -> RowVersions<A>,
     ) -> Result<RowEntry<'_, A>, TryReserveError> {
-        let tree = self.table_or_insert(id.table_id)?;
+        let tree = &self.table_or_insert(id.table_id)?.rows;
         // One descent: the insert takes the chain before it knows whether the row has one.
         // A chain that holds no version costs one small allocation, less than a second
         // descent for each new row.
@@ -225,7 +239,7 @@ impl<A: ConcurrentAllocator> TableRows<A> {
             .get_or_insert(row_of(&id), make(), |_, value| value.clone())
             .map_err(|_| TryReserveError)?;
         Ok(RowEntry {
-            tree,
+            map: self,
             key: id,
             value,
         })
@@ -236,7 +250,7 @@ impl<A: ConcurrentAllocator> TableRows<A> {
         let old = self
             .table_or_insert(id.table_id)
             .ok()
-            .and_then(|tree| tree.insert(row_of(&id), value).ok())
+            .and_then(|tree| tree.rows.insert(row_of(&id), value).ok())
             .unwrap_or_else(|| panic!("{}", crate::alloc::ALLOC_ERR_MSG));
         if let Some(old) = &old {
             old.mark_unlinked();
@@ -246,11 +260,10 @@ impl<A: ConcurrentAllocator> TableRows<A> {
 
     /// Removes the entry of `id`, and returns it.
     pub fn remove(&self, id: &RowID) -> Option<RowEntry<'_, A>> {
-        let tree = self.table(id.table_id)?;
-        let (_, value) = tree.remove_entry(&row_of(id))?;
+        let (_, value) = self.table(id.table_id)?.rows.remove_entry(&row_of(id))?;
         value.mark_unlinked();
         Some(RowEntry {
-            tree,
+            map: self,
             key: id.clone(),
             value,
         })
@@ -267,19 +280,20 @@ impl<A: ConcurrentAllocator> TableRows<A> {
         let mut batch = Vec::with_capacity(VISIT_BATCH);
         let mut from = Bound::Unbounded;
         loop {
-            tree.scan::<i64, ()>((from, Bound::Unbounded), |row_id, _| {
-                batch.push(*row_id);
-                if batch.len() == VISIT_BATCH {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            });
+            tree.rows
+                .scan::<i64, ()>((from, Bound::Unbounded), |row_id, _| {
+                    batch.push(*row_id);
+                    if batch.len() == VISIT_BATCH {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
             let Some(&last) = batch.last() else {
                 return;
             };
             for row_id in batch.drain(..) {
-                if let Some(chain) = tree.remove(&row_id) {
+                if let Some(chain) = tree.rows.remove(&row_id) {
                     chain.mark_unlinked();
                 }
             }
@@ -362,7 +376,7 @@ impl<A: ConcurrentAllocator> TableRows<A> {
                 continue;
             }
             // SAFETY: as in `table`.
-            let tree = unsafe { tree.0.as_ref() };
+            let tree = unsafe { &tree.0.as_ref().rows };
             let mut from = Bound::Included(first);
             loop {
                 let mut scanned = None;
@@ -430,7 +444,7 @@ impl<A: ConcurrentAllocator> TableRows<A> {
     pub fn is_empty(&self) -> bool {
         self.trees().into_iter().all(|(_, tree)| {
             // SAFETY: as in `table`.
-            unsafe { tree.0.as_ref() }.is_empty()
+            unsafe { tree.0.as_ref() }.rows.is_empty()
         })
     }
 
@@ -440,7 +454,7 @@ impl<A: ConcurrentAllocator> TableRows<A> {
         for (_, tree) in self.trees() {
             // SAFETY: as in `table`.
             let tree = unsafe { tree.0.as_ref() };
-            tree.scan::<i64, ()>(.., |_, _| {
+            tree.rows.scan::<i64, ()>(.., |_, _| {
                 len += 1;
                 ControlFlow::Continue(())
             });
@@ -453,6 +467,47 @@ impl<A: ConcurrentAllocator> TableRows<A> {
         for (table_id, _) in self.trees() {
             self.remove_table(MVTableId(table_id));
         }
+    }
+
+    /// Frees each tree that holds no entry and that no walk holds, after it removes the
+    /// tree from the directory. An insert into its table later makes a new tree. Returns
+    /// the number of trees that it freed.
+    ///
+    /// An empty tree keeps its pages until it is freed: a tree keeps the pages that its
+    /// removals free, because a lookup that reads a node without a latch may still read
+    /// them. So without this function, each table that ever had a row keeps memory.
+    ///
+    /// # Safety
+    ///
+    /// No other thread may use the map during the call. An entry or a walk that another
+    /// thread keeps meanwhile is not a use: an entry refers to no tree, and a walk holds
+    /// a count on its tree.
+    pub(super) unsafe fn free_empty_trees(&self) -> usize {
+        let mut freed = 0;
+        for (table_id, tree) in self.trees() {
+            // SAFETY: as in `table`.
+            let held = unsafe { tree.0.as_ref() };
+            if held.walks.load(Ordering::Acquire) != 0 || !held.rows.is_empty() {
+                continue;
+            }
+            let removed = self.tables.remove(&table_id);
+            assert!(
+                removed.is_some_and(|removed| removed.0 == tree.0),
+                "no other thread changes the directory while free_empty_trees runs"
+            );
+            // SAFETY: the tree came from `Box::leak` in `table_or_insert`, and the
+            // directory held it once. No walk holds it, and no other thread uses the map
+            // (the caller's contract), so nothing refers to it.
+            drop(unsafe { Box::from_raw(tree.0.as_ptr()) });
+            freed += 1;
+        }
+        freed
+    }
+
+    /// The number of trees in the directory.
+    #[cfg(any(test, feature = "test_helper"))]
+    pub(super) fn tree_count(&self) -> usize {
+        self.trees().len()
     }
 }
 
@@ -546,8 +601,9 @@ fn row_of_end(id: &RowID) -> i64 {
 
 /// An entry of [`TableRows`]: the row id and a clone of the `Arc` of its chain.
 pub struct RowEntry<'a, A: ConcurrentAllocator> {
-    /// The tree of the table of the row.
-    tree: &'a RowTree<A>,
+    /// The map that held the entry. The entry refers to no tree, so that a cursor can
+    /// keep it while [`TableRows::free_empty_trees`] frees trees.
+    map: &'a TableRows<A>,
     key: RowID,
     value: RowVersions<A>,
 }
@@ -574,10 +630,11 @@ impl<'a, A: ConcurrentAllocator> RowEntry<'a, A> {
     /// Removes the entry from the map if the map still holds this chain for its row id.
     /// Returns whether it did.
     pub fn remove(&self) -> bool {
-        let removed = self
-            .tree
-            .remove_if(&row_of(&self.key), |_, held| Arc::ptr_eq(held, &self.value))
-            .is_some();
+        let removed = self.map.table(self.key.table_id).is_some_and(|tree| {
+            tree.rows
+                .remove_if(&row_of(&self.key), |_, held| Arc::ptr_eq(held, &self.value))
+                .is_some()
+        });
         if removed {
             self.value.mark_unlinked();
         }
@@ -598,18 +655,44 @@ type RowsOfTable<'a, A> = bbtree::bbtree_map::RangeCloned<
 /// A walk over the rows of one table.
 struct TableWalk<'a, A: ConcurrentAllocator> {
     table_id: MVTableId,
-    tree: &'a RowTree<A>,
+    /// Before `_hold`, so that it drops first: the tree must stay while the iterator
+    /// drops.
     rows: RowsOfTable<'a, A>,
+    _hold: WalkHold<'a, A>,
 }
 
 impl<'a, A: ConcurrentAllocator> TableWalk<'a, A> {
     #[inline]
-    fn entry(&self, (row_id, value): (i64, RowVersions<A>)) -> RowEntry<'a, A> {
+    fn entry(
+        &self,
+        map: &'a TableRows<A>,
+        (row_id, value): (i64, RowVersions<A>),
+    ) -> RowEntry<'a, A> {
         RowEntry {
-            tree: self.tree,
+            map,
             key: RowID::new(self.table_id, RowKey::Int(row_id)),
             value,
         }
+    }
+}
+
+/// A count of a walk on a tree, which keeps the tree while the walk lives.
+struct WalkHold<'a, A: ConcurrentAllocator>(&'a TableTree<A>);
+
+impl<'a, A: ConcurrentAllocator> WalkHold<'a, A> {
+    fn new(tree: &'a TableTree<A>) -> Self {
+        // `free_empty_trees` runs while no other thread uses the map, so it cannot run
+        // between the lookup of the tree and this count.
+        tree.walks.fetch_add(1, Ordering::Relaxed);
+        Self(tree)
+    }
+}
+
+impl<A: ConcurrentAllocator> Drop for WalkHold<'_, A> {
+    fn drop(&mut self) {
+        // Release: a `free_empty_trees` that reads a count of zero sees the iterator
+        // dropped.
+        self.0.walks.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -648,10 +731,13 @@ impl<'a, A: ConcurrentAllocator> RowRange<'a, A> {
     fn take_only_row(&mut self) -> Option<RowEntry<'a, A>> {
         self.pending.take()?;
         let (table_id, row_id) = self.start;
-        let tree = self.map.table(MVTableId(table_id))?;
-        let value = tree.get_cloned(&row_id)?;
+        let value = self
+            .map
+            .table(MVTableId(table_id))?
+            .rows
+            .get_cloned(&row_id)?;
         Some(RowEntry {
-            tree,
+            map: self.map,
             key: RowID::new(MVTableId(table_id), RowKey::Int(row_id)),
             value,
         })
@@ -693,12 +779,13 @@ impl<'a, A: ConcurrentAllocator> RowRange<'a, A> {
             if first_row > last_row {
                 continue;
             }
-            // SAFETY: the directory keeps its trees until the map is dropped.
+            // SAFETY: as in `TableRows::table`. The walk takes a count on the tree below,
+            // before the caller lets the reference outlive its use of the map.
             let tree = unsafe { tree.0.as_ref() };
             return Some(TableWalk {
                 table_id: MVTableId(table_id),
-                tree,
-                rows: tree.range_cloned(first_row..=last_row),
+                rows: tree.rows.range_cloned(first_row..=last_row),
+                _hold: WalkHold::new(tree),
             });
         }
     }
@@ -711,10 +798,11 @@ impl<'a, A: ConcurrentAllocator> Iterator for RowRange<'a, A> {
         if self.start == self.end {
             return self.take_only_row();
         }
+        let map = self.map;
         loop {
             if let Some(walk) = &mut self.front {
                 if let Some(row) = walk.rows.next() {
-                    return Some(walk.entry(row));
+                    return Some(walk.entry(map, row));
                 }
                 self.front = None;
             }
@@ -724,7 +812,7 @@ impl<'a, A: ConcurrentAllocator> Iterator for RowRange<'a, A> {
                     // The back end walks the last table that is left.
                     let walk = self.back.as_mut()?;
                     let row = walk.rows.next()?;
-                    return Some(walk.entry(row));
+                    return Some(walk.entry(map, row));
                 }
             }
         }
@@ -736,10 +824,11 @@ impl<'a, A: ConcurrentAllocator> DoubleEndedIterator for RowRange<'a, A> {
         if self.start == self.end {
             return self.take_only_row();
         }
+        let map = self.map;
         loop {
             if let Some(walk) = &mut self.back {
                 if let Some(row) = walk.rows.next_back() {
-                    return Some(walk.entry(row));
+                    return Some(walk.entry(map, row));
                 }
                 self.back = None;
             }
@@ -749,7 +838,7 @@ impl<'a, A: ConcurrentAllocator> DoubleEndedIterator for RowRange<'a, A> {
                     // The front end walks the first table that is left.
                     let walk = self.front.as_mut()?;
                     let row = walk.rows.next_back()?;
-                    return Some(walk.entry(row));
+                    return Some(walk.entry(map, row));
                 }
             }
         }
@@ -1014,6 +1103,28 @@ mod tests {
         assert_eq!(walk.visited, 100);
         let table_two: Vec<(i64, i64)> = (1..=100).map(|row_id| (-2, row_id)).collect();
         assert_eq!(keys(map.iter()), table_two);
+    }
+
+    /// `free_empty_trees` frees the trees of the tables that have no entry, but not a
+    /// tree that a walk holds. An insert after that makes a new tree.
+    #[test]
+    fn free_empty_trees_keeps_trees_with_entries_or_walks() {
+        let map = map_of(&[(-3, 1), (-2, 1), (-2, 2), (-1, 1)]);
+        let mut walk = map.range(row(-2, 1)..=row(-2, 2));
+        assert_eq!(walk.next().map(|entry| row_of(entry.key())), Some(1));
+        map.remove_table(MVTableId(-3));
+        map.remove_table(MVTableId(-2));
+        // SAFETY: no other thread uses the map.
+        assert_eq!(unsafe { map.free_empty_trees() }, 1);
+        assert_eq!(map.tree_count(), 2);
+        assert!(walk.next().is_none());
+        drop(walk);
+        // SAFETY: as above.
+        assert_eq!(unsafe { map.free_empty_trees() }, 1);
+        assert_eq!(map.tree_count(), 1);
+        map.insert(row(-3, 7), chain());
+        assert_eq!(map.tree_count(), 2);
+        assert_eq!(keys(map.iter()), vec![(-3, 7), (-1, 1)]);
     }
 
     #[test]

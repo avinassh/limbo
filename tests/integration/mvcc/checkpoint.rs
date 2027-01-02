@@ -7041,3 +7041,37 @@ fn run_while_auto_checkpoint_paused(sql: &str) -> (MvccTestDbNoConn, Arc<Connect
     assert_eq!(rows.len(), 1, "row lost: {rows:?}");
     (db, other)
 }
+
+/// A TRUNCATE checkpoint frees the row tree of each table that has no row left in the
+/// MvStore, such as a table that was dropped. Before, the MvStore kept an empty tree, with
+/// its pages, for each table that ever had a row, so each CREATE TABLE and DROP TABLE cost
+/// memory until the database closed.
+#[test]
+fn truncate_checkpoint_frees_row_trees_of_dropped_tables() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    let mvcc_store = db.get_mvcc_store();
+    conn.execute("CREATE TABLE keep(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO keep VALUES (1, 'a')").unwrap();
+    for i in 0..10 {
+        conn.execute(format!("CREATE TABLE t{i}(id INTEGER PRIMARY KEY, v TEXT)"))
+            .unwrap();
+        conn.execute(format!("INSERT INTO t{i} VALUES (1, 'a'), (2, 'b')"))
+            .unwrap();
+        conn.execute(format!("DROP TABLE t{i}")).unwrap();
+    }
+    let before = mvcc_store.row_tree_count_for_testing();
+    assert!(before >= 10, "trees before the checkpoint: {before}");
+
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    // No transaction is open, so the GC of the checkpoint removes each row that the
+    // checkpoint wrote to the B-tree, and each deleted row. Then no table has a row.
+    assert_eq!(mvcc_store.row_tree_count_for_testing(), 0);
+
+    // A write after the checkpoint makes a new tree.
+    conn.execute("INSERT INTO keep VALUES (2, 'b')").unwrap();
+    assert_eq!(mvcc_store.row_tree_count_for_testing(), 1);
+    let rows = get_rows(&conn, "SELECT id, v FROM keep");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+}

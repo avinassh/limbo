@@ -5298,6 +5298,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // pre-VACUUM root pages and can alias new objects after root-page
         // reuse, corrupting `index_rows` lookups and SkipMap ordering.
         self.rows.clear();
+        self.free_empty_row_trees();
         self.index_rows.clear();
         self.checkpoint_dirty_table_keys.clear();
         self.checkpoint_dirty_index_keys.clear();
@@ -5331,6 +5332,28 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             self.insert_table_id_to_rootpage(table_id, Some(root_page as u64));
         }
         self.global_header.write().replace(header);
+    }
+
+    /// Frees the tree of each table that has no row left in `rows`, such as a table that
+    /// was dropped. An empty tree keeps the pages that its rows used.
+    ///
+    /// The caller holds `blocking_checkpoint_lock` for writes. Outside passive mode, each
+    /// transaction holds that lock for reads for its whole life, and so does inline GC.
+    /// So when no transaction is open, no other thread uses `rows`: the condition on
+    /// which `reset_after_vacuum` clears `index_rows`. A cursor that outlives its
+    /// transaction can keep entries and walks of `rows`, which stay valid.
+    fn free_empty_row_trees(&self) {
+        turso_assert!(
+            self.blocking_checkpoint_lock.is_write_locked(),
+            "freeing row trees requires the blocking checkpoint lock"
+        );
+        // A passive transaction does not hold the lock, so nothing here keeps it out.
+        if self.experimental_mvcc_passive_checkpoint || !self.txs.is_empty() {
+            return;
+        }
+        // SAFETY: no other thread uses `rows`, as the comment above says.
+        let freed = unsafe { self.rows.free_empty_trees() };
+        tracing::trace!("free_empty_row_trees: freed {freed} trees");
     }
 
     /// Creates the `__turso_internal_mvcc_meta` table and seeds it with
@@ -8400,6 +8423,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .map(|(_, row_versions)| Arc::as_ptr(row_versions) as usize)
             .collect();
         (write_set.len(), distinct_chains.len())
+    }
+
+    /// The number of tables that have a tree in `rows`.
+    #[cfg(feature = "test_helper")]
+    pub fn row_tree_count_for_testing(&self) -> usize {
+        self.rows.tree_count()
     }
 
     /// Whether an incremental GC pass should run now: inline GC is enabled
