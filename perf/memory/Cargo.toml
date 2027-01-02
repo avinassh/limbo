@@ -18,16 +18,20 @@ name = "mvcc-row-memory"
 path = "src/mvcc_row_memory.rs"
 
 [[bin]]
+name = "mvcc-rows-report"
+path = "src/mvcc_rows_report.rs"
+
+[[bin]]
 name = "fts-memory"
 path = "src/fts_memory.rs"
 required-features = ["fts"]
 
 [features]
 stacker = ["turso/stacker"]
-fts = ["turso/fts", "turso_core/fts", "turso_core/test_helper", "dep:tempfile", "dep:turso_sqlite"]
+fts = ["turso/fts", "turso_core/fts", "turso_core/test_helper", "dep:tempfile"]
 
 [dependencies]
-turso_sqlite = { path = "../../sqlite/frontend", optional = true }
+turso_sqlite = { path = "../../sqlite/frontend" }
 turso = { path = "../../bindings/rust", default-features = false }
 turso_core = { path = "../../core", default-features = false, features = ["fs"] }
 turso_sync_engine = { path = "../../sync/engine", default-features = false }
@@ -38,6 +42,7 @@ tracing-subscriber = { workspace = true }
 tracing = { workspace = true }
 stacker = "0.1"
 memory-stats = "1.2.0"
+mimalloc = { workspace = true }
 dhat = "0.3"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

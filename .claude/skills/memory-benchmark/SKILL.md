@@ -49,6 +49,14 @@ python3 perf/memory/analyze-dhat.py /tmp/rows.json --sort-by eb --top 10
 
 The byte values are requested bytes, so debug and release builds give the same numbers.
 
+## MVCC Row Map
+
+`mvcc-rows-report` measures the map of MVCC table rows (`MvStore::rows`): heap per row, heap that stays after deletes, reuse between tables, queue and table churn, and latency percentiles of single reads, updates and inserts, also from several threads. Use it with the divan benchmark `benches/mvcc_rows_benchmark.rs` for changes to that map. Scenarios are in `perf/memory/README.md`.
+
+```bash
+cargo run --release -p memory-benchmark --bin mvcc-rows-report -- --mode all --rows 1000000 --json rows.json
+```
+
 ## FTS Query Allocations
 
 `fts-memory` measures allocations of FTS queries. Commands, corpus options and limits are in `perf/memory/README.md`.

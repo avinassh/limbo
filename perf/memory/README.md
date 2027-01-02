@@ -314,3 +314,48 @@ The dhat file shows the live allocations at the committed measurement as "At exi
 The values count the bytes that the code requests, so they are the same for debug
 and optimized builds. The process RSS is higher because the allocator rounds sizes.
 `--mode wal` runs the same statements in WAL mode for comparison.
+
+# MVCC row map: memory and latency
+
+`mvcc-rows-report` measures the map that holds the table rows of the MVCC store
+(`MvStore::rows`). The divan benchmark `benches/mvcc_rows_benchmark.rs` measures
+the mean time of many operations. This tool measures what divan cannot: the heap
+of the map, and the latency percentiles of single operations.
+
+```bash
+cargo run --release -p memory-benchmark --bin mvcc-rows-report -- \
+  --mode memory|latency|all --rows 1000000 --ops 200000 --threads 4 --json rows.json
+```
+
+Memory scenarios. Each one uses a new database file in a temporary directory:
+
+| Name | Value |
+|------|-------|
+| `memory/fill/<ids>` | Live and highest heap per row after `--rows` inserts, for dense, shuffled and sparse ids |
+| `memory/drain/<ids>` | Heap that stays after all rows are deleted and a checkpoint removes them |
+| `memory/refill/<ids>` | Heap per row after a second table gets the same rows when the first table is empty |
+| `memory/queue` | Heap growth while a window of `--rows / 10` rows moves over `--rows` ids, with checkpoints |
+| `memory/table_churn` | Heap growth for each table that is created, filled with 100 rows and dropped |
+| `memory/tables/<n>` | Live heap per row when 100 000 rows are in `n` tables |
+
+The heap values are the bytes that the code requests from the allocator. Before each
+measurement, the tool runs 1000 small transactions, because the skip maps of the MVCC
+store free removed entries only after later transactions.
+
+Latency scenarios. Each operation is one transaction, and each is timed alone. The
+database is in memory, so the file system does not add latency. The tool stops the
+heap counters first, because they would add contention between threads.
+
+| Name | Operation |
+|------|-----------|
+| `latency/insert_tail` | Insert after the last row |
+| `latency/insert_between` | Insert between rows, in random order |
+| `latency/update`, `latency/read` | Update or read of a random row |
+| `latency/read_<t>t`, `latency/read_hot_<t>t` | Reads from `t` threads, of random rows or of the same 16 rows |
+| `latency/update_<t>t` | `BEGIN CONCURRENT` updates from `t` threads, of rows that no other thread updates |
+| `latency/insert_interleaved_<t>t` | `BEGIN CONCURRENT` inserts from `t` threads after the last row, with alternating ids |
+| `latency/read_with_<w>_writers` | Reads on one thread while `w` threads insert and delete rows between the rows |
+
+Each latency line gives the mean, p50, p90, p99, p99.9 and the maximum in nanoseconds.
+To compare two versions of the map, run both builds on the same machine one after
+the other, and run each more than once.
